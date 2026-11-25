@@ -1,0 +1,27 @@
+--- a/federated_language/compiler/BUILD
++++ b/federated_language/compiler/BUILD
+@@ -107,7 +107,7 @@ py_library(
+         "//federated_language/types:placements",
+         "//federated_language/types:type_analysis",
+         "//federated_language/types:typed_object",
+         "@federated_language_pypi//numpy",
+-        "@protobuf//:protobuf_python",
++        "@federated_language_pypi//protobuf",
+     ],
+ )
+@@ -132,6 +132,6 @@ py_test(
+         "@federated_language_pypi//dm_tree",
+         "@federated_language_pypi//ml_dtypes",
+         "@federated_language_pypi//numpy",
+-        "@protobuf//:protobuf_python",
++        "@federated_language_pypi//protobuf",
+     ],
+ )
+@@ -198,6 +198,6 @@ py_test(
+         "//federated_language/types:placements",
+         "@federated_language_pypi//absl_py",
+         "@federated_language_pypi//numpy",
+-        "@protobuf//:protobuf_python",
++        "@federated_language_pypi//protobuf",
+     ],
+ )

@@ -113,7 +113,7 @@ py_library(
     srcs = ["serialization_utils.py"],
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
-        "@com_google_protobuf//:protobuf_python",
+        "@pypi//protobuf",
         "@pypi//tensorflow",
     ],
 )
@@ -124,8 +124,8 @@ py_test(
     srcs = ["serialization_utils_test.py"],
     deps = [
         ":serialization_utils",
-        "@com_google_protobuf//:protobuf_python",
         "@pypi//absl_py",
+        "@pypi//protobuf",
         "@pypi//tensorflow",
     ],
 )
