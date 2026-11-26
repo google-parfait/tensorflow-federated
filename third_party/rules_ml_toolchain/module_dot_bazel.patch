@@ -1,0 +1,20 @@
+--- a/MODULE.bazel
++++ b/MODULE.bazel
+@@ -44,7 +44,7 @@
+ # TODO: Support HERMETIC_PYTHON_URL, etc to allow specifying a custom built
+ DEFAULT_PYTHON_VERSION = "3.11"
+ 
+-python = use_extension("@rules_python//python/extensions:python.bzl", "python")
++python = use_extension("@rules_python//python/extensions:python.bzl", "python", dev_dependency = True)
+ python.defaults(
+     # The environment variable takes precedence if set.
+     python_version = DEFAULT_PYTHON_VERSION,
+@@ -56,7 +56,7 @@
+ python.toolchain(python_version = "3.14")
+ 
+ ### Pypi
+-pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
++pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip", dev_dependency = True)
+ 
+ [pip.parse(
+     extra_hub_aliases = {
