@@ -297,6 +297,7 @@ pybind_extension(
             "-Wl,-exported_symbols_list,$(location :pybind_exported_symbols.lds)",
         ],
         "@platforms//os:linux": [
+            "-Wl,--exclude-libs,ALL",
             "-Wl,--version-script,$(location :pybind_version_script.lds)",
         ],
         "//conditions:default": [],
@@ -400,6 +401,7 @@ pybind_extension(
             "-Wl,-exported_symbols_list,$(location :pybind_exported_symbols.lds)",
         ],
         "@platforms//os:linux": [
+            "-Wl,--exclude-libs,ALL",
             "-Wl,--version-script,$(location :pybind_version_script.lds)",
         ],
         "//conditions:default": [],
@@ -807,6 +809,7 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = [
         ":executors_packages",
+        "//tensorflow_federated/cc/core/impl/aggregation:aggregation_packages",
         "//tensorflow_federated/cc/core/impl/executor_stacks:executor_stacks_packages",
     ],
     deps = [
@@ -944,6 +947,7 @@ pybind_extension(
             "-Wl,-rpath,@loader_path/../../../../../tensorflow",
         ],
         "@platforms//os:linux": [
+            "-Wl,--exclude-libs,ALL",
             "-Wl,--version-script,$(location :pybind_version_script.lds)",
             "-Wl,-rpath,$$ORIGIN/../../../../../tensorflow",
         ],

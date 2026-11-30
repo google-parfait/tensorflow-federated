@@ -109,7 +109,7 @@ verify_linux_elf_symbols() {
       init_sym="PyInit_tensorflow_bindings"
     fi
     local defined_syms
-    defined_syms="$(nm -D -C --defined-only "${so_path}")"
+    defined_syms="$(nm -D -C -g --defined-only "${so_path}")"
     if ! grep -Fq "${init_sym}" <<< "${defined_syms}"; then
       echo "error: ${so_path} missing exported ${init_sym}" 1>&2
       echo "${defined_syms}" 1>&2
