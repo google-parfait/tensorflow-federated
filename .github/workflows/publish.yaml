@@ -30,6 +30,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
+permissions: {}
+
 jobs:
 
   publish-release:
@@ -49,7 +51,9 @@ jobs:
     steps:
 
     - name: Checkout repository
-      uses: actions/checkout@v4.1.7
+      uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332  # v4.1.7
+      with:
+        persist-credentials: false
 
     - name: Get the latest version
       env:
@@ -70,29 +74,28 @@ jobs:
 
     - name: Get the description
       run: |
+        version_regex="${version//./\\.}"
         description="$(sed --quiet \
-            "/^## Release ${{ env.version }}$/,/^## Release /p" \
+            "/^## Release ${version_regex}$/,/^## Release /p" \
             "RELEASE.md" \
             | head --lines=-1 \
             | sed "s/^#//")"
+        delimiter="EOF_${GITHUB_RUN_ID}_${RANDOM}"
         {
-          echo "description<<EOF"
+          echo "description<<${delimiter}"
           echo "${description}"
-          echo "EOF"
+          echo "${delimiter}"
         } >> "$GITHUB_ENV"
 
     - name: Publish release
-      if: ${{ env.latest_version != env.version }}
+      if: env.latest_version != env.version
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        gh release create "v${{ env.version }}" \
+        gh release create "v${version}" \
             --target="${{ github.sha }}" \
-            --title="TensorFlow Federated ${{ env.version }}" \
-            --notes="$(cat <<'EOF'
-        ${{ env.description }}
-        EOF
-        )"
+            --title="TensorFlow Federated ${version}" \
+            --notes="${description}"
 
   build-package:
     name: Build Package (Python ${{ matrix.python-version }})
@@ -100,6 +103,8 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     timeout-minutes: 60
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -113,61 +118,63 @@ jobs:
 
     - name: Install Bazelisk
       run: |
-        curl -L https://github.com/bazelbuild/bazelisk/releases/download/v1.19.0/bazelisk-linux-amd64 -o /usr/local/bin/bazelisk
-        chmod +x /usr/local/bin/bazelisk
+        bazelisk_version="v1.30.0"
+        bazelisk_sha256="a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8"
+        bazelisk_tmp="$(mktemp)"
+        trap 'rm -f "${bazelisk_tmp}"' EXIT
+        curl -fsSL \
+            "https://github.com/bazelbuild/bazelisk/releases/download/${bazelisk_version}/bazelisk-linux-amd64" \
+            -o "${bazelisk_tmp}"
+        echo "${bazelisk_sha256}  ${bazelisk_tmp}" | sha256sum --check -
+        install -m 0755 "${bazelisk_tmp}" /usr/local/bin/bazelisk
 
     - name: Checkout repository
-      uses: actions/checkout@v4.1.7
+      uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332  # v4.1.7
       with:
         ref: ${{ needs.publish-release.outputs.release-tag }}
+        persist-credentials: false
 
     - name: Authenticate to Google Cloud
       id: auth
-      uses: google-github-actions/auth@v2.1.3
+      uses: google-github-actions/auth@71fee32a0bb7e97b4d33d548e7d957010649d8fa  # v2.1.3
       with:
         credentials_json: ${{ secrets.GOOGLE_CREDENTIALS }}
         create_credentials_file: true
 
-    - name: Set up bazel repository cache
-      uses: actions/cache@v4.0.2
-      with:
-        path: "~/.cache/bazel/"
-        key: ${{ runner.os }}-bazel-py${{ matrix.python-version }}-${{ hashFiles('.bazelversion', '.bazelrc', 'WORKSPACE', 'requirements_lock_*.txt') }}
-        restore-keys: |
-          ${{ runner.os }}-bazel-py${{ matrix.python-version }}-
-          ${{ runner.os }}-bazel-
-
     - name: Set up Python
-      uses: actions/setup-python@v5.1.0
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
       with:
         python-version: ${{ matrix.python-version }}
-        cache: "pip"
 
     - name: Install Python dependencies
       run: |
         pip install --upgrade "pip"
 
     - name: Build Python package
+      env:
+        GOOGLE_CREDENTIALS_FILE: ${{ steps.auth.outputs.credentials_file_path }}
       run: |
         bazelisk run //tools/python_package:build_python_package \
             --repo_env=HERMETIC_PYTHON_VERSION=${{ matrix.python-version }} \
             --build_tag_filters="-nokokoro,-nopresubmit,-requires-gpu-sm90" \
-            --google_credentials="${{ steps.auth.outputs.credentials_file_path }}" \
+            --google_credentials="${GOOGLE_CREDENTIALS_FILE}" \
             --remote_cache="https://storage.googleapis.com/tensorflow-federated-bazel-cache/${{ github.job }}" \
             -- \
             --output_dir="${{ github.workspace }}/dist/"
 
     - name: Upload Python package
-      uses: actions/upload-artifact@v4.3.3
+      uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808  # v4.3.3
       with:
         name: python-package-distributions-${{ matrix.python-version }}
         path: dist/*.whl
 
   test-package:
     name: Test Package (Python ${{ matrix.python-version }})
-    needs: [build-package]
+    needs: [publish-release, build-package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -175,21 +182,21 @@ jobs:
     steps:
 
     - name: Checkout repository
-      uses: actions/checkout@v4.1.7
+      uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332  # v4.1.7
       with:
         ref: ${{ needs.publish-release.outputs.release-tag }}
+        persist-credentials: false
 
     - name: Download Python package
-      uses: actions/download-artifact@v4.1.7
+      uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e  # v4.1.7
       with:
         name: python-package-distributions-${{ matrix.python-version }}
         path: dist/
 
     - name: Set up Python
-      uses: actions/setup-python@v5.1.0
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
       with:
         python-version: ${{ matrix.python-version }}
-        cache: "pip"
 
     - name: Ensure ELF inspection tools are installed
       run: |
@@ -213,11 +220,11 @@ jobs:
     steps:
 
     - name: Download Python package
-      uses: actions/download-artifact@v4.1.7
+      uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e  # v4.1.7
       with:
         pattern: python-package-distributions-*
         merge-multiple: true
         path: dist/
 
     - name: Publish Python package
-      uses: pypa/gh-action-pypi-publish@v1.8.14
+      uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
