@@ -671,7 +671,7 @@ class ComposingExecutor : public ExecutorBase<ValueFuture> {
 
     // Materialize and merge the results from each child executor.
     absl::Mutex mutex;
-    std::optional<OwnedValueId> current ABSL_GUARDED_BY(mutex) = std::nullopt;
+    std::optional<OwnedValueId> current = std::nullopt;
 
     ParallelTasks materialize_tasks;
 

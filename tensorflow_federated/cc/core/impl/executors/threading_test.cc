@@ -95,7 +95,7 @@ TEST_F(ThreadPoolTest, MultipleThreads) {
   constexpr int32_t NUM_WORK = 100;
   ThreadPool pool(/*num_threads=*/10, /*name=*/"test");
   absl::Mutex results_mutex;
-  std::vector<int32_t> results ABSL_GUARDED_BY(results_mutex), expected_results;
+  std::vector<int32_t> results, expected_results;
   results.reserve(NUM_WORK);
   expected_results.reserve(NUM_WORK);
   absl::BlockingCounter blocking_counter(NUM_WORK);
