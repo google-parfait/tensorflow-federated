@@ -27,9 +27,9 @@ py_library(
     name = "building_block_test_utils",
     srcs = ["building_block_test_utils.py"],
     deps = [
-        "@com_google_protobuf//:protobuf_python",
         "@federated_language//federated_language",
         "@pypi//numpy",
+        "@pypi//protobuf",
     ],
 )
 
