@@ -32,11 +32,11 @@ dependencies = [
   'dp-accounting==0.6.0',
   'federated_language~=0.5.4',
   'grpcio~=1.74',
-  'ml_dtypes>=0.5.0',
+  'ml_dtypes>=0.5.1',
   'numpy~=2.0',
   'portpicker~=1.6',
   'scipy~=1.16',
-  'tensorflow>=2.21.0,==2.21.*',
+  'tensorflow>=2.22.0,==2.22.*',
   'tqdm~=4.64',
 ]
 dynamic = ["version"]

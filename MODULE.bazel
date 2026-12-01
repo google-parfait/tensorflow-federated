@@ -20,14 +20,14 @@ module(
 )
 
 # Direct dependencies (preserving existing repository names).
-bazel_dep(name = "abseil-cpp", version = "20250814.1", repo_name = "com_google_absl")
+bazel_dep(name = "abseil-cpp", version = "20260526.0", repo_name = "com_google_absl")
 bazel_dep(name = "bazel_skylib", version = "1.8.2")
 # Required by non-module @com_google_cc_differential_privacy//algorithms:rand.
 bazel_dep(name = "boringssl", version = "0.20250514.0")
 bazel_dep(name = "federated_language", version = "0.5.4")
 bazel_dep(name = "google_benchmark", version = "1.8.4", repo_name = "com_google_benchmark")
 bazel_dep(name = "googletest", version = "1.17.0", repo_name = "com_google_googletest")
-bazel_dep(name = "grpc", version = "1.74.1", repo_name = "com_github_grpc_grpc")
+bazel_dep(name = "grpc", version = "1.81.0", repo_name = "com_github_grpc_grpc")
 bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "protobuf", version = "31.1", repo_name = "com_google_protobuf")
 bazel_dep(name = "pybind11_abseil", version = "202402.0")
@@ -45,11 +45,11 @@ internal_configure = use_extension(
 )
 use_repo(internal_configure, "pybind11")
 
-# Keep abseil-cpp aligned with TensorFlow 2.21.0 even if transitive modules
-# (such as rules_ml_toolchain) request newer versions.
+# Keep abseil-cpp aligned with TensorFlow 2.22.0 even if transitive modules
+# (such as rules_ml_toolchain) request other versions.
 single_version_override(
     module_name = "abseil-cpp",
-    version = "20250814.1",
+    version = "20260526.0",
 )
 
 # Remove duplicate gRPC ABSL_FLAG definitions that collide with libtensorflow_cc.so.2.
@@ -57,16 +57,17 @@ single_version_override(
     module_name = "grpc",
     patch_strip = 1,
     patches = ["//third_party/grpc:grpc.patch"],
-    version = "1.74.1",
+    version = "1.81.0",
 )
 
-# Align grpc-java with grpc 1.74.x (googleapis pulls 1.66.0).
+# Align grpc-java with grpc 1.81.x (googleapis pulls 1.66.0).
 single_version_override(
     module_name = "grpc-java",
-    version = "1.74.0",
+    version = "1.82.0",
 )
 
 # Use hermetic Python headers from rules_python instead of @system_python.
+# Keep protobuf at 31.1 to match TensorFlow 2.22.0's python_init_rules.bzl / MODULE.bazel.
 single_version_override(
     module_name = "protobuf",
     patch_strip = 1,
@@ -114,16 +115,16 @@ archive_override(
 )
 
 # Hermetic Clang + lld + glibc 2.27 sysroot toolchain for Linux so binaries
-# match TensorFlow 2.21.0's Clang/lld ABI and stay manylinux_2_27 compatible.
+# match TensorFlow 2.22.0's Clang/lld ABI and stay manylinux_2_27 compatible.
 bazel_dep(name = "rules_ml_toolchain")
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-9+4rpwQMv77PxA+AGMWpwcjioakWHi4nJ7UQ0iPHrJo=",
+    integrity = "sha256-OwVoeEJCcEHGXRvC9K7aOjB5VXEg9b6MNGkAh6iMXeU=",
     patch_strip = 1,
     patches = ["//third_party/rules_ml_toolchain:module_dot_bazel.patch"],
-    strip_prefix = "rules_ml_toolchain-3a4df0c8e9e51687ac4c62c793a00a27286e5e83",
+    strip_prefix = "rules_ml_toolchain-2eddbc595cc0bbe650c2640204f66b14f015f1a8",
     urls = [
-        "https://github.com/google-ml-infra/rules_ml_toolchain/archive/3a4df0c8e9e51687ac4c62c793a00a27286e5e83.tar.gz",
+        "https://github.com/google-ml-infra/rules_ml_toolchain/archive/2eddbc595cc0bbe650c2640204f66b14f015f1a8.tar.gz",
     ],
 )
 register_toolchains(
@@ -165,6 +166,7 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/log:vlog_is_on",
+        "@com_google_absl//absl/status:status_macros",
     ],
     visibility = ["//visibility:public"],
 )

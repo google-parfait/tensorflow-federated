@@ -6,7 +6,7 @@
 +    version = "202402.0",
 +)
 +
-+bazel_dep(name = "abseil-cpp", version = "20250814.1", repo_name = "com_google_absl")
++bazel_dep(name = "abseil-cpp", version = "20260526.0", repo_name = "com_google_absl")
 +bazel_dep(name = "bazel_skylib", version = "1.8.2")
 +bazel_dep(name = "platforms", version = "1.0.0")
 +bazel_dep(name = "pybind11_bazel", version = "2.13.6")

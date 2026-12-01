@@ -112,7 +112,7 @@ six==1.17.0
     #   astunparse
     #   google-pasta
     #   tensorflow
-tensorflow==2.21.0
+tensorflow==2.22.0
     # via -r requirements.in
 termcolor==3.3.0
     # via tensorflow
