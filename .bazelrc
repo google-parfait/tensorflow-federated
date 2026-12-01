@@ -3,10 +3,6 @@
 # See https://docs.bazel.build/versions/master/user-manual.html#config for
 # details on the various configuration options.
 
-# Enable Bzlmod and disable legacy WORKSPACE evaluation.
-common --enable_bzlmod
-common --noenable_workspace
-
 # Enable verbose failures for testing only.
 build --verbose_failures
 
@@ -90,7 +86,6 @@ common:linux --copt=-Wno-error=unused-command-line-argument
 common:linux --linkopt="-fuse-ld=lld"
 common:linux --linkopt="-lm"
 
-common --incompatible_enable_cc_toolchain_resolution
 common --repo_env=USE_HERMETIC_CC_TOOLCHAIN=1
 common:linux --repo_env=LLVM_VERSION=18
 common:linux --repo_env=SYSROOT_DIST=linux_glibc_2_27
@@ -99,9 +94,6 @@ common:linux --repo_env=SYSROOT_DIST=linux_glibc_2_27
 build:linux --cxxopt=-std=c++17
 build:linux --host_cxxopt=-std=c++17
 
-# Do not risk cache corruption. See:
-# https://github.com/bazelbuild/bazel/issues/3360
-build:linux --experimental_guard_against_concurrent_changes
 build:linux --dynamic_mode=off
 
 # Configure short or long logs
