@@ -40,89 +40,9 @@ unset f
 usage() {
   local script_name
   script_name=$(basename "${0}")
-  echo "usage: ${script_name} --package=<path>"
-  echo "  --package=<path>  A path to a local Python package."
-}
-
-verify_linux_elf_symbols() {
-  local pkg_dir="$1"
-  if ! command -v readelf >/dev/null 2>&1 || ! command -v nm >/dev/null 2>&1; then
-    echo "error: readelf and nm (binutils) are required for Linux ELF checks" 1>&2
-    exit 1
-  fi
-
-  local tf_so_matches=("${pkg_dir}/cc/core/impl/executors"/tensorflow_bindings*.so)
-  local exec_so_matches=("${pkg_dir}/cc/core/impl/executors"/executor_bindings*.so)
-  local stack_so_matches=("${pkg_dir}/cc/core/impl/executor_stacks"/executor_stack_bindings*.so)
-
-  if [[ "${#tf_so_matches[@]}" -ne 1 || ! -f "${tf_so_matches[0]}" ]]; then
-    echo "error: expected one tensorflow_bindings*.so under ${pkg_dir}" 1>&2
-    exit 1
-  fi
-  if [[ "${#exec_so_matches[@]}" -ne 1 || ! -f "${exec_so_matches[0]}" ]]; then
-    echo "error: expected one executor_bindings*.so under ${pkg_dir}" 1>&2
-    exit 1
-  fi
-  if [[ -e "${stack_so_matches[0]}" ]]; then
-    echo "error: unexpected executor_stack_bindings*.so under ${pkg_dir}" 1>&2
-    exit 1
-  fi
-
-  local tf_so="${tf_so_matches[0]}"
-  local exec_so="${exec_so_matches[0]}"
-
-  local dynamic_info
-  dynamic_info="$(readelf -d "${tf_so}")"
-  if ! grep -Eq '\((RUNPATH|RPATH)\).*\$ORIGIN/\.\./\.\./\.\./\.\./\.\./tensorflow' <<< "${dynamic_info}"; then
-    echo "error: ${tf_so} missing expected \$ORIGIN/../../../../../tensorflow RPATH/RUNPATH" 1>&2
-    echo "${dynamic_info}" 1>&2
-    exit 1
-  fi
-  if ! grep -Fq 'libtensorflow_framework.so.2' <<< "${dynamic_info}"; then
-    echo "error: ${tf_so} missing NEEDED libtensorflow_framework.so.2" 1>&2
-    echo "${dynamic_info}" 1>&2
-    exit 1
-  fi
-  if ! grep -Fq 'libtensorflow_cc.so.2' <<< "${dynamic_info}"; then
-    echo "error: ${tf_so} missing NEEDED libtensorflow_cc.so.2" 1>&2
-    echo "${dynamic_info}" 1>&2
-    exit 1
-  fi
-
-  local tf_undef_syms
-  tf_undef_syms="$(nm -D -C --undefined-only "${tf_so}")"
-  if ! grep -Eq 'MixingHashState.*kSeed' <<< "${tf_undef_syms}"; then
-    echo "error: ${tf_so} missing undefined MixingHashState::kSeed symbol" 1>&2
-    exit 1
-  fi
-  if grep -Fq 'DescriptorPool::generated_pool' <<< "${tf_undef_syms}"; then
-    echo "error: ${tf_so} unexpectedly has undefined DescriptorPool::generated_pool" 1>&2
-    exit 1
-  fi
-
-  local so_path
-  local init_sym
-  for so_path in "${exec_so}" "${tf_so}"; do
-    if [[ "${so_path}" == "${exec_so}" ]]; then
-      init_sym="PyInit_executor_bindings"
-    else
-      init_sym="PyInit_tensorflow_bindings"
-    fi
-    local defined_syms
-    defined_syms="$(nm -D -C -g --defined-only "${so_path}")"
-    if ! grep -Fq "${init_sym}" <<< "${defined_syms}"; then
-      echo "error: ${so_path} missing exported ${init_sym}" 1>&2
-      echo "${defined_syms}" 1>&2
-      exit 1
-    fi
-    if grep -Eq 'tensorflow_federated::|google::protobuf::' <<< "${defined_syms}"; then
-      echo "error: ${so_path} leaks hidden C++ symbols" 1>&2
-      grep -E 'tensorflow_federated::|google::protobuf::' <<< "${defined_syms}" | head -n 20 1>&2
-      exit 1
-    fi
-  done
-
-  echo "Verified Linux ELF RPATH, NEEDED, and symbol visibility checks."
+  echo "usage: ${script_name} --package=<path> [--max_glibc=<major.minor>]"
+  echo "  --package=<path>          A path to a local Python package."
+  echo "  --max_glibc=<major.minor> Optional maximum Linux GLIBC symbol version."
 }
 
 main() {
@@ -181,12 +101,17 @@ main() {
   python_cmd=$(setup_hermetic_python "${runfiles_dir}")
 
   local package=""
+  local max_glibc=""
 
   while [[ "$#" -gt 0 ]]; do
     local option="$1"
     case "${option}" in
       --package=*)
         package="${option#*=}"
+        shift
+        ;;
+      --max_glibc=*)
+        max_glibc="${option#*=}"
         shift
         ;;
       *)
@@ -242,7 +167,11 @@ main() {
   if [[ "$(uname -s)" == "Linux" ]]; then
     local tff_pkg_dir
     tff_pkg_dir="$(python -I -c "import os, tensorflow_federated as tff; print(os.path.dirname(tff.__file__))")"
-    verify_linux_elf_symbols "${tff_pkg_dir}"
+    if [[ -n "${max_glibc}" ]]; then
+      python -I "${verify_script}" elf "${tff_pkg_dir}" "--max_glibc=${max_glibc}"
+    else
+      python -I "${verify_script}" elf "${tff_pkg_dir}"
+    fi
   fi
 
   python -I -c "import tensorflow_federated as tff; print(tff.__version__)"

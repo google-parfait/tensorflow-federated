@@ -76,37 +76,22 @@ build tool used to compile Tensorflow Federated.
 <code class="devsite-terminal">cd "tensorflow-federated"</code>
 </pre>
 
-### 4. Create a virtual environment.
+### 4. Build the TensorFlow Federated Python package.
 
 <pre class="prettyprint lang-bsh">
-<code class="devsite-terminal">python3 -m venv "venv"</code>
-<code class="devsite-terminal">source "venv/bin/activate"</code>
-<code class="devsite-terminal tfo-terminal-venv">pip install --upgrade "pip"</code>
-<code class="devsite-terminal tfo-terminal-venv">pip install numpy</code>
+<code class="devsite-terminal">mkdir -p "/tmp/tensorflow_federated"</code>
+<code class="devsite-terminal">bazel build //tools/python_package:wheel</code>
+<code class="devsite-terminal">cp "$(bazel cquery --output=files //tools/python_package:wheel)" "/tmp/tensorflow_federated/"</code>
 </pre>
 
-### 5. Build the TensorFlow Federated Python package.
-
-<pre class="prettyprint lang-bsh">
-<code class="devsite-terminal">mkdir "/tmp/tensorflow_federated"</code>
-<code class="devsite-terminal">bazel run //tools/python_package:build_python_package -- \
-    --output_dir="/tmp/tensorflow_federated"</code>
-</pre>
-
-### 6. Exit the virtual environment
-
-<pre class="prettyprint lang-bsh">
-<code class="devsite-terminal">deactivate</code>
-</pre>
-
-### 7. Create a new project.
+### 5. Create a new project.
 
 <pre class="prettyprint lang-bsh">
 <code class="devsite-terminal">mkdir "/tmp/project"</code>
 <code class="devsite-terminal">cd "/tmp/project"</code>
 </pre>
 
-### 8. Create a new virtual environment.
+### 6. Create a new virtual environment.
 
 <pre class="prettyprint lang-bsh">
 <code class="devsite-terminal">python3 -m venv "venv"</code>
@@ -116,7 +101,7 @@ build tool used to compile Tensorflow Federated.
 
 Note: To exit the virtual environment, run `deactivate`.
 
-### 9. Install the TensorFlow Federated Python package.
+### 7. Install the TensorFlow Federated Python package.
 
 <pre class="prettyprint lang-bsh">
 <code class="devsite-terminal tfo-terminal-venv">pip install --upgrade "/tmp/tensorflow_federated/"*".whl"</code>

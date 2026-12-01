@@ -17,20 +17,9 @@ licenses(["notice"])
 exports_files([
     "LICENSE",
     "README.md",
+    "pyproject.toml",
     "requirements.txt",
 ])
-
-filegroup(
-    name = "pyproject_toml",
-    srcs = ["pyproject.toml"],
-    visibility = ["//tools/python_package:python_package_tool"],
-)
-
-filegroup(
-    name = "setup_py",
-    srcs = ["setup.py"],
-    visibility = ["//tools/python_package:python_package_tool"],
-)
 
 # Use the PyPI protobuf package as the runtime of `py_proto_library` so Python
 # targets use compiled upb instead of pure-Python protobuf from @protobuf.

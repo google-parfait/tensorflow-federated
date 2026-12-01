@@ -141,26 +141,24 @@ jobs:
         credentials_json: ${{ secrets.GOOGLE_CREDENTIALS }}
         create_credentials_file: true
 
-    - name: Set up Python
-      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
-      with:
-        python-version: ${{ matrix.python-version }}
-
-    - name: Install Python dependencies
-      run: |
-        pip install --upgrade "pip"
-
     - name: Build Python package
       env:
         GOOGLE_CREDENTIALS_FILE: ${{ steps.auth.outputs.credentials_file_path }}
       run: |
-        bazelisk run //tools/python_package:build_python_package \
-            --repo_env=HERMETIC_PYTHON_VERSION=${{ matrix.python-version }} \
-            --build_tag_filters="-nokokoro,-nopresubmit,-requires-gpu-sm90" \
-            --google_credentials="${GOOGLE_CREDENTIALS_FILE}" \
-            --remote_cache="https://storage.googleapis.com/tensorflow-federated-bazel-cache/${{ github.job }}" \
-            -- \
-            --output_dir="${{ github.workspace }}/dist/"
+        flags=(
+            --repo_env=HERMETIC_PYTHON_VERSION=${{ matrix.python-version }}
+            --build_tag_filters="-nokokoro,-nopresubmit,-requires-gpu-sm90"
+            --google_credentials="${GOOGLE_CREDENTIALS_FILE}"
+            --remote_cache="https://storage.googleapis.com/tensorflow-federated-bazel-cache/${{ github.job }}"
+        )
+        bazelisk build "${flags[@]}" //tools/python_package:wheel
+        wheel_path="$(bazelisk cquery "${flags[@]}" --profile=/dev/null --output=files //tools/python_package:wheel)"
+        if [[ -z "${wheel_path}" || ! -f "${wheel_path}" ]]; then
+          echo "ERROR: Expected a single wheel file, got: '${wheel_path}'" >&2
+          exit 1
+        fi
+        mkdir -p "${{ github.workspace }}/dist"
+        cp "${wheel_path}" "${{ github.workspace }}/dist/"
 
     - name: Upload Python package
       uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808  # v4.3.3
@@ -208,7 +206,9 @@ jobs:
     - name: Test Python package
       run: |
         package="$(ls "${{ github.workspace }}/dist/"*".whl" | head -n1)"
-        bash tools/python_package/test_python_package.sh --package="${package}"
+        bash tools/python_package/test_python_package.sh \
+            --package="${package}" \
+            --max_glibc=2.27
 
   publish-package:
     name: Publish Package

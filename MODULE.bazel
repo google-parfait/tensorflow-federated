@@ -222,3 +222,13 @@ override_repo(pip, federated_language_pypi = "pypi")
 # Use the PyPI protobuf package (with compiled upb) as the runtime of
 # `py_proto_library` instead of pure-Python `@com_google_protobuf//:protobuf_python`.
 register_toolchains("//:python_proto_toolchain")
+
+wheel_config = use_repo_rule(
+    "//tools/python_package:wheel_config.bzl",
+    "tff_wheel_config",
+)
+wheel_config(
+    name = "tff_wheel_config",
+    pyproject_toml = "//:pyproject.toml",
+    version_py = "//tensorflow_federated:version.py",
+)
