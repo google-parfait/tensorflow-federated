@@ -761,6 +761,189 @@ class FunctionalModelDeltaClientWorkExecutionTest(
     )
     self.assertNotAllClose(functional_output.update, frozen_output.update)
 
+  def test_tensor_scan_multi_step_post_training_loss_matches_dataset_reduce(
+      self,
+  ):
+    _, functional_model = self._create_dataset_and_functional_model()
+    optimizer = sgdm.build_sgdm(learning_rate=0.01, momentum=0.9)
+    ds_work = model_delta_client_work.build_functional_model_delta_client_work(
+        model=functional_model,
+        optimizer=optimizer,
+        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
+        loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
+    )
+    ts_work = model_delta_client_work.build_functional_model_delta_client_work(
+        model=functional_model,
+        optimizer=optimizer,
+        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
+        loop_implementation=loop_builder.LoopImplementation.TENSOR_SCAN,
+    )
+
+    # 8 examples across 4 full batches of size 2 so multiple local SGD+momentum
+    # steps run per round, plus a trailing all-masked batch in `ts_client_data`.
+    x_all = np.array(
+        [
+            [1.0, 2.0],
+            [2.0, 1.0],
+            [3.0, 0.5],
+            [0.5, 3.0],
+            [1.5, 1.5],
+            [2.5, 2.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    y_all = (x_all[:, :1] * 2.0 - x_all[:, 1:2] * 1.0 + 0.5).astype(np.float32)
+    ds_batches = tf.data.Dataset.from_tensor_slices(
+        collections.OrderedDict(x=x_all, y=y_all)
+    ).batch(2)
+    x_padded = np.concatenate(
+        [x_all, np.zeros((2, 2), dtype=np.float32)], axis=0
+    ).reshape(5, 2, 2)
+    y_padded = np.concatenate(
+        [y_all, np.zeros((2, 1), dtype=np.float32)], axis=0
+    ).reshape(5, 2, 1)
+    mask = np.array(
+        [
+            [True, True],
+            [True, True],
+            [True, True],
+            [True, True],
+            [False, False],
+        ],
+        dtype=np.bool_,
+    )
+    ts_client_data = collections.OrderedDict([
+        (
+            loop_builder.TENSOR_DATASET_DATA_KEY,
+            collections.OrderedDict(x=x_padded, y=y_padded),
+        ),
+        (loop_builder.TENSOR_DATASET_VALID_EXAMPLE_MASK_KEY, mask),
+    ])
+
+    def eval_loss(weights: model_weights_lib.ModelWeights) -> float:
+      preds = functional_model.predict_on_batch(
+          (weights.trainable, weights.non_trainable),
+          tf.constant(x_all),
+          training=False,
+      )
+      return float(
+          functional_model.loss(output=preds, label=tf.constant(y_all)).numpy()
+      )
+
+    ds_weights = model_weights_lib.ModelWeights(
+        *functional_model.initial_weights
+    )
+    ts_weights = model_weights_lib.ModelWeights(
+        *functional_model.initial_weights
+    )
+    initial_loss = eval_loss(ds_weights)
+
+    ds_state = ds_work.initialize()
+    ts_state = ts_work.initialize()
+    for _ in range(3):
+      ds_out = ds_work.next(ds_state, [ds_weights], [ds_batches])
+      ts_out = ts_work.next(ts_state, [ts_weights], [ts_client_data])
+      ds_state = ds_out.state
+      ts_state = ts_out.state
+
+      self.assertAllClose(
+          ts_out.result[0].update, ds_out.result[0].update, rtol=1e-6, atol=1e-6
+      )
+      self.assertEqual(
+          ts_out.measurements['train']['num_examples'],
+          ds_out.measurements['train']['num_examples'],
+      )
+      ds_weights = model_weights_lib.ModelWeights(
+          trainable=tuple(
+              w - d
+              for w, d in zip(ds_weights.trainable, ds_out.result[0].update)
+          ),
+          non_trainable=ds_weights.non_trainable,
+      )
+      ts_weights = model_weights_lib.ModelWeights(
+          trainable=tuple(
+              w - d
+              for w, d in zip(ts_weights.trainable, ts_out.result[0].update)
+          ),
+          non_trainable=ts_weights.non_trainable,
+      )
+      ds_post_loss = eval_loss(ds_weights)
+      ts_post_loss = eval_loss(ts_weights)
+      self.assertAllClose(ts_post_loss, ds_post_loss, rtol=1e-6, atol=1e-6)
+
+    self.assertLess(eval_loss(ts_weights), initial_loss)
+
+    # Also verify partial-batch parity (7 examples -> batches of 2, 2, 2, 1)
+    # over 3 rounds directly on `build_functional_model_delta_update`.
+    x_partial = x_all[:7]
+    y_partial = y_all[:7]
+    ds_partial = tf.data.Dataset.from_tensor_slices(
+        collections.OrderedDict(x=x_partial, y=y_partial)
+    ).batch(2)
+    ts_partial = collections.OrderedDict([
+        (
+            loop_builder.TENSOR_DATASET_DATA_KEY,
+            collections.OrderedDict(
+                x=np.concatenate(
+                    [x_partial, np.zeros((1, 2), dtype=np.float32)], axis=0
+                ).reshape(4, 2, 2),
+                y=np.concatenate(
+                    [y_partial, np.zeros((1, 1), dtype=np.float32)], axis=0
+                ).reshape(4, 2, 1),
+            ),
+        ),
+        (
+            loop_builder.TENSOR_DATASET_VALID_EXAMPLE_MASK_KEY,
+            np.array(
+                [[True, True], [True, True], [True, True], [True, False]],
+                dtype=np.bool_,
+            ),
+        ),
+    ])
+    ds_update_fn = model_delta_client_work.build_functional_model_delta_update(
+        model=functional_model,
+        weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
+        loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
+    )
+    ts_update_fn = model_delta_client_work.build_functional_model_delta_update(
+        model=functional_model,
+        weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
+        loop_implementation=loop_builder.LoopImplementation.TENSOR_SCAN,
+    )
+    p_ds_weights = model_weights_lib.ModelWeights(
+        *functional_model.initial_weights
+    )
+    p_ts_weights = model_weights_lib.ModelWeights(
+        *functional_model.initial_weights
+    )
+    for _ in range(3):
+      p_ds_res, _ = ds_update_fn(optimizer, p_ds_weights, ds_partial)
+      p_ts_res, _ = ts_update_fn(optimizer, p_ts_weights, ts_partial)
+      self.assertAllClose(
+          p_ts_res.update, p_ds_res.update, rtol=1e-6, atol=1e-6
+      )
+      self.assertAllClose(p_ts_res.update_weight, p_ds_res.update_weight)
+      p_ds_weights = model_weights_lib.ModelWeights(
+          trainable=tuple(
+              w - d.numpy()
+              for w, d in zip(p_ds_weights.trainable, p_ds_res.update)
+          ),
+          non_trainable=p_ds_weights.non_trainable,
+      )
+      p_ts_weights = model_weights_lib.ModelWeights(
+          trainable=tuple(
+              w - d.numpy()
+              for w, d in zip(p_ts_weights.trainable, p_ts_res.update)
+          ),
+          non_trainable=p_ts_weights.non_trainable,
+      )
+      self.assertAllClose(
+          eval_loss(p_ts_weights), eval_loss(p_ds_weights), rtol=1e-6, atol=1e-6
+      )
+    self.assertLess(eval_loss(p_ts_weights), initial_loss)
+
 
 if __name__ == '__main__':
   cpp_execution_contexts.set_sync_local_cpp_execution_context()

@@ -119,43 +119,39 @@ def _build_local_evaluation(
 def _build_functional_local_evaluation(
     model: functional.FunctionalModel,
     model_weights_type: federated_language.StructType,
-    batch_type: Union[
-        federated_language.StructType, federated_language.TensorType
-    ],
+    client_data_type: federated_language.Type,
     loop_implementation: loop_builder.LoopImplementation = loop_builder.LoopImplementation.DATASET_REDUCE,
 ) -> federated_language.framework.Computation:
   """Creates client evaluation logic for a functional model.
 
   This produces an unplaced function that evaluates a
-  `tff.learning.models.FunctionalModel` on a `tf.data.Dataset`. This function
-  can be mapped to placed data.
+  `tff.learning.models.FunctionalModel` on a `tf.data.Dataset` or tensor client
+  dataset. This function can be mapped to placed data.
 
   The TFF type notation for the returned computation is:
 
   ```
-  (<M, D*> → <local_outputs=N>)
+  (<M, D> → <local_outputs=N>)
   ```
 
-  Where `M` is the model weights type structure, `D` is the type structure of a
-  single data point, and `N` is the type structure of the local metrics.
+  Where `M` is the model weights type structure, `D` is the client dataset type
+  structure, and `N` is the type structure of the local metrics.
 
   Args:
     model: A `tff.learning.models.FunctionalModel`.
     model_weights_type: The `federated_language.Type` of the model parameters
       that will be used in the forward pass.
-    batch_type: The type of one entry in the dataset.
+    client_data_type: The `federated_language.Type` of one client's dataset.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
 
   Returns:
     A federated computation (an instance of `federated_language.Computation`)
-    that accepts
-    model parameters and sequential data, and returns the evaluation metrics.
+    that accepts model parameters and client data, and returns the evaluation
+    metrics.
   """
 
-  @tensorflow_computation.tf_computation(
-      model_weights_type, federated_language.SequenceType(batch_type)
-  )
+  @tensorflow_computation.tf_computation(model_weights_type, client_data_type)
   @tf.function
   def local_eval(weights, dataset):
     def reduce_fn(state, batch):
@@ -209,6 +205,12 @@ def _build_fed_eval_client_work(
     loop_implementation: loop_builder.LoopImplementation,
 ) -> client_works.ClientWorkProcess:
   """Builds a `ClientWorkProcess` that performs model evaluation at clients."""
+
+  if loop_implementation == loop_builder.LoopImplementation.TENSOR_SCAN:
+    raise TypeError(
+        '`LoopImplementation.TENSOR_SCAN` requires a '
+        '`tff.learning.models.FunctionalModel`. Got a callable `model_fn`.'
+    )
 
   def _tensor_type_from_tensor_like(x):
     x_as_tensor = tf.convert_to_tensor(x)
@@ -306,11 +308,13 @@ def _build_functional_fed_eval_client_work(
       tuple(ndarray_to_tensorspec(w) for w in model.initial_weights[1]),
   )
   tuple_weights_type = (weights_type.trainable, weights_type.non_trainable)
-  batch_type = tensorflow_types.to_type(model.input_spec)
+  client_data_type = loop_builder.client_data_type_from_input_spec(
+      model.input_spec, loop_implementation=loop_implementation
+  )
   local_eval = _build_functional_local_evaluation(
       model,
       tuple_weights_type,  # pyrefly: ignore[bad-argument-type]
-      batch_type,  # pyrefly: ignore[bad-argument-type]
+      client_data_type,
       loop_implementation=loop_implementation,
   )
 
@@ -333,9 +337,7 @@ def _build_functional_fed_eval_client_work(
   def init_fn():
     return metrics_aggregation_process.initialize()
 
-  @tensorflow_computation.tf_computation(
-      model_weights_type, federated_language.SequenceType(batch_type)
-  )
+  @tensorflow_computation.tf_computation(model_weights_type, client_data_type)
   def client_update_computation(model_weights, client_data):
     # Switch to the tuple expected by FunctionalModel.
     tuple_weights = (model_weights.trainable, model_weights.non_trainable)
@@ -347,7 +349,7 @@ def _build_functional_fed_eval_client_work(
           model_weights_type, federated_language.CLIENTS
       ),
       federated_language.FederatedType(
-          federated_language.SequenceType(batch_type),
+          client_data_type,
           federated_language.CLIENTS,
       ),
   )

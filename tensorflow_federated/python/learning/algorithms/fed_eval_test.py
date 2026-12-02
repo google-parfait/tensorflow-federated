@@ -633,6 +633,90 @@ class FunctionalFedEvalProcessTest(tf.test.TestCase, parameterized.TestCase):
           functional_model, metrics_aggregation_process='not_a_process'
       )
 
+  @tensorflow_test_utils.skip_test_for_gpu
+  def test_functional_evaluation_tensor_scan_matches_dataset_reduce(self):
+    datasets = self.create_test_datasets()
+    batch_type = tensorflow_types.to_type(datasets[0].element_spec)
+
+    def build_metrics_fn():
+      return collections.OrderedDict(
+          loss=keras.metrics.MeanSquaredError(),
+          num_examples=counters.NumExamplesCounter(),
+          num_batches=counters.NumBatchesCounter(),
+      )
+
+    functional_model = functional.functional_model_from_keras(
+        keras_model=model_examples.build_linear_regression_keras_functional_model(
+            feature_dims=2
+        ),
+        loss_fn=keras.losses.MeanSquaredError(),
+        input_spec=batch_type,
+        metrics_constructor=build_metrics_fn,
+    )
+    ds_eval_process = fed_eval.build_fed_eval(
+        functional_model,
+        loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
+    )
+    ts_eval_process = fed_eval.build_fed_eval(
+        functional_model,
+        loop_implementation=loop_builder.LoopImplementation.TENSOR_SCAN,
+    )
+
+    tensor_datasets = []
+    for ds in datasets:
+      batches = list(ds.as_numpy_iterator())
+      x_batches = np.stack([b['x'] for b in batches], axis=0)
+      y_batches = np.stack([b['y'] for b in batches], axis=0)
+      num_batches, batch_size = x_batches.shape[:2]
+      # Append one all-masked padding batch to verify empty-batch skipping.
+      x_with_pad = np.concatenate(
+          [x_batches, np.zeros((1, batch_size, 2), dtype=np.float32)], axis=0
+      )
+      y_with_pad = np.concatenate(
+          [y_batches, np.zeros((1, batch_size, 1), dtype=np.float32)], axis=0
+      )
+      mask = np.concatenate(
+          [
+              np.ones((num_batches, batch_size), dtype=np.bool_),
+              np.zeros((1, batch_size), dtype=np.bool_),
+          ],
+          axis=0,
+      )
+      tensor_datasets.append(
+          collections.OrderedDict([
+              (
+                  loop_builder.TENSOR_DATASET_DATA_KEY,
+                  collections.OrderedDict(x=x_with_pad, y=y_with_pad),
+              ),
+              (loop_builder.TENSOR_DATASET_VALID_EXAMPLE_MASK_KEY, mask),
+          ])
+      )
+
+    ds_output = ds_eval_process.next(ds_eval_process.initialize(), datasets)
+    ts_output = ts_eval_process.next(
+        ts_eval_process.initialize(), tensor_datasets
+    )
+    self.assertAllClose(ts_output.metrics, ds_output.metrics)
+
+  def test_tensor_scan_raises_for_callable_model_fn(self):
+    datasets = self.create_test_datasets()
+    batch_type = tensorflow_types.to_type(datasets[0].element_spec)
+
+    def tff_model_fn():
+      return keras_utils.from_keras_model(
+          model_examples.build_linear_regression_keras_functional_model(
+              feature_dims=2
+          ),
+          loss=keras.losses.MeanSquaredError(),
+          input_spec=batch_type,
+      )
+
+    with self.assertRaisesRegex(TypeError, 'FunctionalModel'):
+      fed_eval.build_fed_eval(
+          tff_model_fn,
+          loop_implementation=loop_builder.LoopImplementation.TENSOR_SCAN,
+      )
+
 
 if __name__ == '__main__':
   cpp_execution_contexts.set_sync_local_cpp_execution_context()

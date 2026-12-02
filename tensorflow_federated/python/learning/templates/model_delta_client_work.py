@@ -101,6 +101,11 @@ def build_model_delta_update_with_tff_optimizer(
   Returns:
     A `tf.function`.
   """
+  if loop_implementation == loop_builder.LoopImplementation.TENSOR_SCAN:
+    raise TypeError(
+        '`LoopImplementation.TENSOR_SCAN` requires a '
+        '`tff.learning.models.FunctionalModel`. Got a callable `model_fn`.'
+    )
   model = model_fn()
   dataset_reduce_fn = loop_builder.build_training_loop(
       loop_implementation=loop_implementation
@@ -231,6 +236,11 @@ def build_model_delta_client_work(
   Returns:
     A `ClientWorkProcess`.
   """
+  if loop_implementation == loop_builder.LoopImplementation.TENSOR_SCAN:
+    raise TypeError(
+        '`LoopImplementation.TENSOR_SCAN` requires a '
+        '`tff.learning.models.FunctionalModel`. Got a callable `model_fn`.'
+    )
   py_typecheck.check_type(client_weighting, client_weight_lib.ClientWeighting)
 
   if metrics_aggregator is None:
@@ -334,7 +344,7 @@ def build_functional_model_delta_update(
   def client_update_fn(
       optimizer: optimizer_base.Optimizer,
       initial_weights: Any,
-      dataset: tf.data.Dataset,
+      dataset: Any,
   ):
     initial_trainable_weights, initial_non_trainable_weights = initial_weights
     trainable_tensor_specs = tf.nest.map_structure(
@@ -468,8 +478,9 @@ def build_functional_model_delta_client_work(
   py_typecheck.check_type(model, functional.FunctionalModel)
   py_typecheck.check_type(optimizer, optimizer_base.Optimizer)
   py_typecheck.check_type(client_weighting, client_weight_lib.ClientWeighting)
-  element_type = tensorflow_types.to_type(model.input_spec)
-  data_type = federated_language.SequenceType(element_type)
+  data_type = loop_builder.client_data_type_from_input_spec(
+      model.input_spec, loop_implementation=loop_implementation
+  )
 
   def ndarray_to_tensorspec(ndarray):
     return tf.TensorSpec(

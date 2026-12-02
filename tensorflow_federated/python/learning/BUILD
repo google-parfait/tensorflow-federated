@@ -50,7 +50,12 @@ py_library(
 py_library(
     name = "loop_builder",
     srcs = ["loop_builder.py"],
-    deps = ["@pypi//tensorflow"],
+    deps = [
+        "//tensorflow_federated/python/core/environments/tensorflow_frontend:tensorflow_types",
+        "@federated_language//federated_language",
+        "@pypi//numpy",
+        "@pypi//tensorflow",
+    ],
 )
 
 py_cpu_gpu_test(

@@ -367,7 +367,9 @@ py_library(
     srcs = ["type_checks.py"],
     deps = [
         "//tensorflow_federated/python/core/environments/tensorflow_frontend:tensorflow_types",
+        "//tensorflow_federated/python/learning:loop_builder",
         "@federated_language//federated_language",
+        "@pypi//numpy",
     ],
 )
 
@@ -376,6 +378,7 @@ py_test(
     srcs = ["type_checks_test.py"],
     deps = [
         ":type_checks",
+        "//tensorflow_federated/python/learning:loop_builder",
         "@federated_language//federated_language",
         "@pypi//numpy",
         "@pypi//tensorflow",
