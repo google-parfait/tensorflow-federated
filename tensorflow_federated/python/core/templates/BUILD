@@ -1,5 +1,4 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
-load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -20,7 +19,6 @@ licenses(["notice"])
 py_library(
     name = "templates",
     srcs = ["__init__.py"],
-    type_checking = True,
     visibility = ["//tensorflow_federated:__pkg__"],
     deps = [
         ":aggregation_process",
@@ -33,7 +31,6 @@ py_library(
 py_library(
     name = "aggregation_process",
     srcs = ["aggregation_process.py"],
-    type_checking = True,
     deps = [
         ":errors",
         ":measured_process",
@@ -61,13 +58,11 @@ py_test(
 py_library(
     name = "errors",
     srcs = ["errors.py"],
-    type_checking = True,
 )
 
 py_library(
     name = "estimation_process",
     srcs = ["estimation_process.py"],
-    type_checking = True,
     deps = [
         ":errors",
         ":iterative_process",
@@ -94,7 +89,6 @@ py_test(
 py_library(
     name = "iterative_process",
     srcs = ["iterative_process.py"],
-    type_checking = True,
     deps = [
         ":errors",
         "//tensorflow_federated/python/common_libs:py_typecheck",
@@ -120,7 +114,6 @@ py_test(
 py_library(
     name = "measured_process",
     srcs = ["measured_process.py"],
-    type_checking = True,
     deps = [
         ":errors",
         ":iterative_process",

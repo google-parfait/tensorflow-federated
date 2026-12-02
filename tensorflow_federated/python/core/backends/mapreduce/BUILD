@@ -1,5 +1,4 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
-load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -25,7 +24,6 @@ licenses(["notice"])
 py_library(
     name = "mapreduce",
     srcs = ["__init__.py"],
-    type_checking = True,
     visibility = ["//tensorflow_federated/python/core/backends:__pkg__"],
     deps = [
         ":compiler",
@@ -38,7 +36,6 @@ py_library(
 py_library(
     name = "compiler",
     srcs = ["compiler.py"],
-    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "//tensorflow_federated/python/common_libs:structure",
@@ -78,7 +75,6 @@ py_test(
 py_library(
     name = "forms",
     srcs = ["forms.py"],
-    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "//tensorflow_federated/python/common_libs:structure",
@@ -104,7 +100,6 @@ py_test(
 py_library(
     name = "form_utils",
     srcs = ["form_utils.py"],
-    type_checking = True,
     deps = [
         ":compiler",
         ":forms",
@@ -146,7 +141,6 @@ py_test(
 py_library(
     name = "distribute_aggregate_test_utils",
     srcs = ["distribute_aggregate_test_utils.py"],
-    type_checking = True,
     deps = [
         ":forms",
         "//tensorflow_federated/python/core/environments/tensorflow_frontend:tensorflow_computation",
@@ -160,7 +154,6 @@ py_library(
 py_library(
     name = "intrinsics",
     srcs = ["intrinsics.py"],
-    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "//tensorflow_federated/python/common_libs:structure",
@@ -192,7 +185,6 @@ py_test(
 py_library(
     name = "mapreduce_test_utils",
     srcs = ["mapreduce_test_utils.py"],
-    type_checking = True,
     deps = [
         ":forms",
         "//tensorflow_federated/python/core/environments/tensorflow_frontend:tensorflow_computation",

@@ -1,5 +1,4 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
-load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -21,14 +20,12 @@ licenses(["notice"])
 py_library(
     name = "executors",
     srcs = ["__init__.py"],
-    type_checking = True,
     visibility = ["//tools/python_package:python_package_tool"],
 )
 
 py_library(
     name = "cardinality",
     srcs = ["cardinality.py"],
-    type_checking = True,
     deps = [
         "//tensorflow_federated/proto/v0:executor_py_pb2",
         "@federated_language//federated_language",
@@ -53,7 +50,6 @@ py_test(
 py_library(
     name = "cpp_to_python_executor",
     srcs = ["cpp_to_python_executor.py"],
-    type_checking = True,
     deps = [
         ":executor_bindings",
         ":executors_errors",
@@ -79,7 +75,6 @@ py_test(
 py_library(
     name = "data_conversions",
     srcs = ["data_conversions.py"],
-    type_checking = True,
     deps = ["@federated_language//federated_language"],
 )
 
@@ -99,7 +94,6 @@ py_library(
     name = "executor_bindings",
     srcs = ["executor_bindings.py"],
     data = ["//tensorflow_federated/cc/core/impl/executors:executor_bindings"],
-    type_checking = True,
     visibility = [
         ":executors_packages",
         "//tensorflow_federated/python/core/impl:impl_users",
@@ -134,13 +128,11 @@ py_library(
     name = "executor_test_utils_bindings",
     srcs = ["executor_test_utils_bindings.py"],
     data = ["//tensorflow_federated/cc/core/impl/executors:executor_test_utils_bindings"],
-    type_checking = True,
 )
 
 py_library(
     name = "executor_utils",
     srcs = ["executor_utils.py"],
-    type_checking = True,
     deps = ["@federated_language//federated_language"],
 )
 
@@ -160,7 +152,6 @@ py_test(
 py_library(
     name = "executors_errors",
     srcs = ["executors_errors.py"],
-    type_checking = True,
     deps = [
         "@federated_language//federated_language",
         "@pypi//grpcio",
@@ -170,7 +161,6 @@ py_library(
 py_library(
     name = "remote_executor",
     srcs = ["remote_executor.py"],
-    type_checking = True,
     deps = [
         ":cardinality",
         ":remote_executor_stub",
@@ -205,14 +195,12 @@ py_test(
 py_library(
     name = "remote_executor_stub",
     srcs = ["remote_executor_stub.py"],
-    type_checking = True,
     deps = ["//tensorflow_federated/proto/v0:executor_py_pb2"],
 )
 
 py_library(
     name = "remote_executor_grpc_stub",
     srcs = ["remote_executor_grpc_stub.py"],
-    type_checking = True,
     deps = [
         ":executors_errors",
         ":remote_executor_stub",
@@ -244,7 +232,6 @@ py_test(
 py_library(
     name = "value_serialization",
     srcs = ["value_serialization.py"],
-    type_checking = True,
     deps = [
         ":executor_utils",
         "//tensorflow_federated/proto/v0:executor_py_pb2",
