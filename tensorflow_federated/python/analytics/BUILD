@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -23,6 +24,7 @@ licenses(["notice"])
 py_library(
     name = "analytics",
     srcs = ["__init__.py"],
+    type_checking = True,
     visibility = ["//tensorflow_federated:__pkg__"],
     deps = [
         ":count_distinct",
@@ -39,6 +41,7 @@ py_library(
 py_library(
     name = "data_processing",
     srcs = ["data_processing.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "@pypi//tensorflow",
@@ -59,12 +62,14 @@ py_test(
 py_library(
     name = "histogram_test_utils",
     srcs = ["histogram_test_utils.py"],
+    type_checking = True,
     deps = ["@pypi//tensorflow"],
 )
 
 py_library(
     name = "histogram_processing",
     srcs = ["histogram_processing.py"],
+    type_checking = True,
     deps = ["@pypi//tensorflow"],
 )
 
@@ -82,6 +87,7 @@ py_test(
 py_library(
     name = "differential_privacy",
     srcs = ["differential_privacy.py"],
+    type_checking = True,
     deps = [
         "@pypi//dp_accounting",
     ],
@@ -90,6 +96,7 @@ py_library(
 py_library(
     name = "count_distinct",
     srcs = ["count_distinct.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/core/environments/tensorflow_frontend:tensorflow_computation",
         "@federated_language//federated_language",

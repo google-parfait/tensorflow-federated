@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 load("//tools:build_defs.bzl", "py_cpu_gpu_test")
 
 package(
@@ -19,6 +20,7 @@ licenses(["notice"])
 py_library(
     name = "algorithms",
     srcs = ["__init__.py"],
+    type_checking = True,
     visibility = ["//tensorflow_federated/python/learning:__pkg__"],
     deps = [
         ":fed_avg",
@@ -36,6 +38,7 @@ py_library(
 py_library(
     name = "fed_avg",
     srcs = ["fed_avg.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:factory",
         "//tensorflow_federated/python/aggregators:factory_utils",
@@ -84,6 +87,7 @@ py_cpu_gpu_test(
 py_library(
     name = "fed_avg_with_optimizer_schedule",
     srcs = ["fed_avg_with_optimizer_schedule.py"],
+    type_checking = True,
     deps = [
         ":fed_avg",
         "//tensorflow_federated/python/aggregators:factory",
@@ -134,6 +138,7 @@ py_cpu_gpu_test(
 py_library(
     name = "fed_prox",
     srcs = ["fed_prox.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:factory",
         "//tensorflow_federated/python/aggregators:factory_utils",
@@ -186,6 +191,7 @@ py_cpu_gpu_test(
 py_library(
     name = "fed_sgd",
     srcs = ["fed_sgd.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:factory",
         "//tensorflow_federated/python/aggregators:mean",
@@ -239,6 +245,7 @@ py_cpu_gpu_test(
 py_library(
     name = "kmeans_clustering",
     srcs = ["kmeans_clustering.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:factory",
         "//tensorflow_federated/python/aggregators:factory_utils",
@@ -272,6 +279,7 @@ py_test(
 py_library(
     name = "mime",
     srcs = ["mime.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:factory",
         "//tensorflow_federated/python/aggregators:factory_utils",
@@ -350,6 +358,7 @@ py_cpu_gpu_test(
 py_library(
     name = "fed_eval",
     srcs = ["fed_eval.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:mean",
         "//tensorflow_federated/python/common_libs:py_typecheck",
@@ -407,6 +416,7 @@ py_cpu_gpu_test(
 py_library(
     name = "personalization_eval",
     srcs = ["personalization_eval.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:sampling",
         "//tensorflow_federated/python/common_libs:py_typecheck",
@@ -446,6 +456,7 @@ py_cpu_gpu_test(
 py_library(
     name = "fed_multi_model_eval",
     srcs = ["fed_multi_model_eval.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:mean",
         "//tensorflow_federated/python/common_libs:py_typecheck",

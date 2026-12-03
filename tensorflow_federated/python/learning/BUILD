@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 load("//tools:build_defs.bzl", "py_cpu_gpu_test")
 
 package(
@@ -26,6 +27,7 @@ licenses(["notice"])
 py_library(
     name = "learning",
     srcs = ["__init__.py"],
+    type_checking = True,
     visibility = ["//tensorflow_federated:__pkg__"],
     deps = [
         ":client_weight_lib",
@@ -44,12 +46,14 @@ py_library(
 py_library(
     name = "client_weight_lib",
     srcs = ["client_weight_lib.py"],
+    type_checking = True,
     deps = ["@pypi//tensorflow"],
 )
 
 py_library(
     name = "loop_builder",
     srcs = ["loop_builder.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/core/environments/tensorflow_frontend:tensorflow_types",
         "@federated_language//federated_language",
@@ -72,6 +76,7 @@ py_cpu_gpu_test(
 py_library(
     name = "model_update_aggregator",
     srcs = ["model_update_aggregator.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:differential_privacy",
         "//tensorflow_federated/python/aggregators:factory",
@@ -102,6 +107,7 @@ py_test(
 py_library(
     name = "debug_measurements",
     srcs = ["debug_measurements.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:factory",
         "//tensorflow_federated/python/aggregators:measurements",
@@ -128,6 +134,7 @@ py_test(
 py_library(
     name = "tensor_utils",
     srcs = ["tensor_utils.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "@pypi//tensorflow",

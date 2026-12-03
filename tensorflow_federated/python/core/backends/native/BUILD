@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -21,6 +22,7 @@ licenses(["notice"])
 py_library(
     name = "native",
     srcs = ["__init__.py"],
+    type_checking = True,
     visibility = ["//tensorflow_federated/python/core/backends:__pkg__"],
     deps = [
         ":compiler",
@@ -32,6 +34,7 @@ py_library(
 py_library(
     name = "compiler",
     srcs = ["compiler.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/core/backends/mapreduce:compiler",
         "//tensorflow_federated/python/core/environments/tensorflow_backend:compiled_computation_transformations",
@@ -57,6 +60,7 @@ py_test(
 py_library(
     name = "cpp_execution_contexts",
     srcs = ["cpp_execution_contexts.py"],
+    type_checking = True,
     visibility = [
         ":native_packages",
         "//tensorflow_federated/python/core:core_users",
@@ -94,6 +98,7 @@ py_test(
 py_library(
     name = "mergeable_comp_compiler",
     srcs = ["mergeable_comp_compiler.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/core/backends/mapreduce:compiler",
         "//tensorflow_federated/python/core/environments/tensorflow_backend:tensorflow_building_block_factory",

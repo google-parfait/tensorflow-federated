@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -21,12 +22,14 @@ licenses(["notice"])
 py_library(
     name = "hierarchical_histogram",
     srcs = ["__init__.py"],
+    type_checking = True,
     visibility = ["//tools/python_package:python_package_tool"],
 )
 
 py_library(
     name = "hierarchical_histogram_factory",
     srcs = ["hierarchical_histogram_factory.py"],
+    type_checking = True,
     deps = [
         ":clipping_factory",
         "//tensorflow_federated/python/aggregators:differential_privacy",
@@ -60,6 +63,7 @@ py_test(
 py_library(
     name = "hierarchical_histogram_lib",
     srcs = ["hierarchical_histogram_lib.py"],
+    type_checking = True,
     deps = [
         ":clipping_factory",
         ":hierarchical_histogram_factory",
@@ -88,6 +92,7 @@ py_test(
 py_library(
     name = "hierarchical_histogram_decoder",
     srcs = ["hierarchical_histogram_decoder.py"],
+    type_checking = True,
     deps = [
         ":build_tree_from_leaf",
         "@pypi//numpy",
@@ -110,6 +115,7 @@ py_test(
 py_library(
     name = "build_tree_from_leaf",
     srcs = ["build_tree_from_leaf.py"],
+    type_checking = True,
     deps = ["@pypi//numpy"],
 )
 
@@ -126,6 +132,7 @@ py_test(
 py_library(
     name = "clipping_factory",
     srcs = ["clipping_factory.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/aggregators:factory",
         "//tensorflow_federated/python/aggregators:sum_factory",

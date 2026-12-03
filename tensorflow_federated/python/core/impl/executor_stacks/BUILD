@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -19,12 +20,14 @@ licenses(["notice"])
 py_library(
     name = "executor_stacks",
     srcs = ["__init__.py"],
+    type_checking = True,
     visibility = ["//tools/python_package:python_package_tool"],
 )
 
 py_library(
     name = "cpp_executor_factory",
     srcs = ["cpp_executor_factory.py"],
+    type_checking = True,
     deps = [
         ":executor_stack_bindings",
         "//tensorflow_federated/python/core/environments/tensorflow_backend:tensorflow_executor_bindings",
@@ -52,6 +55,7 @@ py_test(
 py_library(
     name = "executor_stack_bindings",
     srcs = ["executor_stack_bindings.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/core/environments/tensorflow_backend:tensorflow_executor_bindings",
         "//tensorflow_federated/python/core/impl/executors:executor_bindings",
@@ -79,6 +83,7 @@ py_test(
 py_library(
     name = "python_executor_stacks",
     srcs = ["python_executor_stacks.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "@federated_language//federated_language",

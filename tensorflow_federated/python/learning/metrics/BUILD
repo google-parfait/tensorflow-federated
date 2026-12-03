@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -21,6 +22,7 @@ licenses(["notice"])
 py_library(
     name = "metrics",
     srcs = ["__init__.py"],
+    type_checking = True,
     visibility = ["//tensorflow_federated/python/learning:__pkg__"],
     deps = [
         ":aggregator",
@@ -36,6 +38,7 @@ py_library(
 py_library(
     name = "sum_aggregation_factory",
     srcs = ["sum_aggregation_factory.py"],
+    type_checking = True,
     deps = [
         ":aggregation_utils",
         ":types",
@@ -79,6 +82,7 @@ py_test(
 py_library(
     name = "aggregation_utils",
     srcs = ["aggregation_utils.py"],
+    type_checking = True,
     deps = [
         ":types",
         "//tensorflow_federated/python/common_libs:py_typecheck",
@@ -105,6 +109,7 @@ py_test(
 py_library(
     name = "aggregator",
     srcs = ["aggregator.py"],
+    type_checking = True,
     deps = [
         ":aggregation_utils",
         ":sampling_aggregation_factory",
@@ -136,6 +141,7 @@ py_test(
 py_library(
     name = "counters",
     srcs = ["counters.py"],
+    type_checking = True,
     deps = [
         "@pypi//keras",
         "@pypi//numpy",
@@ -157,6 +163,7 @@ py_test(
 py_library(
     name = "keras_finalizer",
     srcs = ["keras_finalizer.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "@pypi//keras",
@@ -181,6 +188,7 @@ py_test(
 py_library(
     name = "keras_utils",
     srcs = ["keras_utils.py"],
+    type_checking = True,
     deps = [
         "//tensorflow_federated/python/core/environments/tensorflow_frontend:variable_utils",
         "@pypi//keras",
@@ -218,12 +226,14 @@ py_test(
 py_library(
     name = "types",
     srcs = ["types.py"],
+    type_checking = True,
     deps = ["@federated_language//federated_language"],
 )
 
 py_library(
     name = "sampling_aggregation_factory",
     srcs = ["sampling_aggregation_factory.py"],
+    type_checking = True,
     deps = [
         ":aggregation_utils",
         ":types",
