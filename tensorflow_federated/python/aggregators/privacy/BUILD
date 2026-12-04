@@ -1,5 +1,4 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
-load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -11,7 +10,6 @@ licenses(["notice"])
 py_library(
     name = "query",
     srcs = ["query.py"],
-    type_checking = True,
     deps = [
         "@pypi//dp_accounting",
         "@pypi//tensorflow",
@@ -33,7 +31,6 @@ py_test(
 py_library(
     name = "tree",
     srcs = ["tree.py"],
-    type_checking = True,
     deps = [
         ":query",
         "@pypi//dp_accounting",
@@ -56,7 +53,6 @@ py_test(
 py_library(
     name = "quantile",
     srcs = ["quantile.py"],
-    type_checking = True,
     deps = [
         ":query",
         ":tree",
@@ -81,5 +77,4 @@ py_test(
 py_library(
     name = "test_utils",
     srcs = ["test_utils.py"],
-    type_checking = True,
 )

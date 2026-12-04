@@ -1,5 +1,4 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
-load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -22,21 +21,18 @@ licenses(["notice"])
 py_library(
     name = "common_libs",
     srcs = ["__init__.py"],
-    type_checking = True,
     visibility = ["//tools/python_package:python_package_tool"],
 )
 
 py_library(
     name = "async_utils",
     srcs = ["async_utils.py"],
-    type_checking = True,
     deps = ["@federated_language//federated_language"],
 )
 
 py_library(
     name = "deprecation",
     srcs = ["deprecation.py"],
-    type_checking = True,
 )
 
 py_test(
@@ -51,7 +47,6 @@ py_test(
 py_library(
     name = "golden",
     srcs = ["golden.py"],
-    type_checking = True,
     deps = ["@pypi//absl_py"],
 )
 
@@ -81,7 +76,6 @@ py_test(
 py_library(
     name = "py_typecheck",
     srcs = ["py_typecheck.py"],
-    type_checking = True,
     deps = [
         "@pypi//attrs",
     ],
@@ -100,7 +94,6 @@ py_test(
 py_library(
     name = "structure",
     srcs = ["structure.py"],
-    type_checking = True,
     deps = [
         ":deprecation",
         "@federated_language//federated_language/common_libs:structure",

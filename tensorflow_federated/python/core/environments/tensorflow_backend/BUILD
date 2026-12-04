@@ -1,5 +1,4 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
-load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 load("//tools:build_defs.bzl", "py_cpu_gpu_test")
 
 package(
@@ -22,14 +21,12 @@ licenses(["notice"])
 py_library(
     name = "tensorflow_backend",
     srcs = ["__init__.py"],
-    type_checking = True,
     visibility = ["//tools/python_package:python_package_tool"],
 )
 
 py_library(
     name = "compiled_computation_transformations",
     srcs = ["compiled_computation_transformations.py"],
-    type_checking = True,
     deps = [
         ":graph_optimizations",
         ":graph_spec",
@@ -61,7 +58,6 @@ py_test(
 py_library(
     name = "graph_optimizations",
     srcs = ["graph_optimizations.py"],
-    type_checking = True,
     deps = [
         ":graph_spec",
         "@pypi//absl_py",
@@ -81,7 +77,6 @@ py_test(
 py_library(
     name = "graph_spec",
     srcs = ["graph_spec.py"],
-    type_checking = True,
     deps = [
         "@pypi//attrs",
         "@pypi//tensorflow",
@@ -100,7 +95,6 @@ py_test(
 py_library(
     name = "graph_utils",
     srcs = ["graph_utils.py"],
-    type_checking = True,
     deps = ["@pypi//tensorflow"],
 )
 
@@ -117,7 +111,6 @@ py_test(
 py_library(
     name = "serialization_utils",
     srcs = ["serialization_utils.py"],
-    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "@pypi//protobuf",
@@ -140,7 +133,6 @@ py_test(
 py_library(
     name = "tensorflow_building_block_factory",
     srcs = ["tensorflow_building_block_factory.py"],
-    type_checking = True,
     deps = [
         ":tensorflow_computation_factory",
         ":type_conversions",
@@ -164,7 +156,6 @@ py_test(
 py_library(
     name = "tensorflow_computation_factory",
     srcs = ["tensorflow_computation_factory.py"],
-    type_checking = True,
     deps = [
         ":serialization_utils",
         ":tensorflow_utils",
@@ -198,7 +189,6 @@ py_cpu_gpu_test(
 py_library(
     name = "tensorflow_computation_test_utils",
     srcs = ["tensorflow_computation_test_utils.py"],
-    type_checking = True,
     deps = [
         ":tensorflow_utils",
         "//tensorflow_federated/python/common_libs:structure",
@@ -212,7 +202,6 @@ py_library(
 py_library(
     name = "tensorflow_computation_transformations",
     srcs = ["tensorflow_computation_transformations.py"],
-    type_checking = True,
     deps = [
         ":serialization_utils",
         "//tensorflow_federated/python/common_libs:py_typecheck",
@@ -242,7 +231,6 @@ py_library(
     name = "tensorflow_executor_bindings",
     srcs = ["tensorflow_executor_bindings.py"],
     data = ["//tensorflow_federated/cc/core/impl/executors:tensorflow_bindings"],
-    type_checking = True,
     deps = ["@pypi//tensorflow"],
 )
 
@@ -266,14 +254,12 @@ py_test(
 py_library(
     name = "tensorflow_test_utils",
     srcs = ["tensorflow_test_utils.py"],
-    type_checking = True,
     deps = ["@pypi//tensorflow"],
 )
 
 py_library(
     name = "tensorflow_tree_transformations",
     srcs = ["tensorflow_tree_transformations.py"],
-    type_checking = True,
     deps = [
         ":tensorflow_building_block_factory",
         ":tensorflow_computation_factory",
@@ -299,7 +285,6 @@ py_test(
 py_library(
     name = "tensorflow_utils",
     srcs = ["tensorflow_utils.py"],
-    type_checking = True,
     deps = [
         ":graph_utils",
         ":serialization_utils",
@@ -337,7 +322,6 @@ py_test(
 py_library(
     name = "type_conversions",
     srcs = ["type_conversions.py"],
-    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:deprecation",
         "//tensorflow_federated/python/common_libs:py_typecheck",
