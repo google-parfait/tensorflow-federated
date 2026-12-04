@@ -2,6 +2,7 @@ load("@pybind11_bazel//:build_defs.bzl", "pybind_extension")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary")
+load("//third_party/bazel_rules/rules_python/python:py_binary.bzl", "py_binary")
 load("//tools:build_defs.bzl", "tff_cc_cpu_gpu_test")
 
 package(
@@ -486,6 +487,7 @@ genrule(
 py_binary(
     name = "make_reduce_lambda_test_graph",
     srcs = ["make_reduce_lambda_test_graph.py"],
+    type_checking = True,
     deps = [
         "@pypi//absl_py",
         "@pypi//tensorflow",
@@ -505,6 +507,7 @@ genrule(
 py_binary(
     name = "make_structural_reduce_test_graph",
     srcs = ["make_structural_reduce_test_graph.py"],
+    type_checking = True,
     deps = [
         "@pypi//absl_py",
         "@pypi//tensorflow",

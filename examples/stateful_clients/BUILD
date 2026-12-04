@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
+load("//third_party/bazel_rules/rules_python/python:py_binary.bzl", "py_binary")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -10,6 +11,7 @@ licenses(["notice"])
 py_binary(
     name = "emnist_fedavg_main",
     srcs = ["emnist_fedavg_main.py"],
+    type_checking = True,
     deps = [
         ":stateful_fedavg_tf",
         ":stateful_fedavg_tff",
