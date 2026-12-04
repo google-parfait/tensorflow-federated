@@ -1,5 +1,4 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
-load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -21,14 +20,12 @@ licenses(["notice"])
 py_library(
     name = "tensorflow_frontend",
     srcs = ["__init__.py"],
-    type_checking = True,
     visibility = ["//tools/python_package:python_package_tool"],
 )
 
 py_library(
     name = "tensorflow_computation",
     srcs = ["tensorflow_computation.py"],
-    type_checking = True,
     deps = [
         ":tensorflow_serialization",
         ":tensorflow_types",
@@ -56,7 +53,6 @@ py_test(
 py_library(
     name = "tensorflow_computation_context",
     srcs = ["tensorflow_computation_context.py"],
-    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "//tensorflow_federated/python/common_libs:structure",
@@ -86,7 +82,6 @@ py_test(
 py_library(
     name = "tensorflow_serialization",
     srcs = ["tensorflow_serialization.py"],
-    type_checking = True,
     deps = [
         ":tensorflow_computation_context",
         ":variable_utils",
@@ -117,7 +112,6 @@ py_test(
 py_library(
     name = "variable_utils",
     srcs = ["variable_utils.py"],
-    type_checking = True,
     deps = [
         "@pypi//numpy",
         "@pypi//tensorflow",
@@ -127,7 +121,6 @@ py_library(
 py_library(
     name = "tensorflow_types",
     srcs = ["tensorflow_types.py"],
-    type_checking = True,
     deps = [
         "@federated_language//federated_language",
         "@pypi//dm_tree",

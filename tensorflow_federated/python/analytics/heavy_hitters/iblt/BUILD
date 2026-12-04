@@ -1,5 +1,4 @@
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
-load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
 
 package(
     default_applicable_licenses = ["//:package_license"],
@@ -22,7 +21,6 @@ licenses(["notice"])
 py_library(
     name = "iblt",
     srcs = ["__init__.py"],
-    type_checking = True,
     visibility = ["//tensorflow_federated/python/analytics/heavy_hitters:__pkg__"],
     deps = [
         ":chunkers",
@@ -37,7 +35,6 @@ py_library(
 py_library(
     name = "iblt_clipping",
     srcs = ["iblt_clipping.py"],
-    type_checking = True,
     deps = [
         ":iblt_factory",
         "//tensorflow_federated/python/aggregators:factory",
@@ -67,7 +64,6 @@ py_test(
 py_library(
     name = "iblt_lib",
     srcs = ["iblt_lib.py"],
-    type_checking = True,
     deps = [
         ":chunkers",
         ":hyperedge_hashers",
@@ -78,7 +74,6 @@ py_library(
 py_library(
     name = "chunkers",
     srcs = ["chunkers.py"],
-    type_checking = True,
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "@pypi//absl_py",
@@ -90,7 +85,6 @@ py_library(
 py_library(
     name = "hyperedge_hashers",
     srcs = ["hyperedge_hashers.py"],
-    type_checking = True,
     deps = ["@pypi//tensorflow"],
 )
 
@@ -134,7 +128,6 @@ py_test(
 py_library(
     name = "iblt_tff",
     srcs = ["iblt_tff.py"],
-    type_checking = True,
     deps = [
         ":chunkers",
         ":iblt_lib",
@@ -166,7 +159,6 @@ py_test(
 py_library(
     name = "iblt_tensor",
     srcs = ["iblt_tensor.py"],
-    type_checking = True,
     deps = [
         ":chunkers",
         ":iblt_lib",
@@ -189,7 +181,6 @@ py_test(
 py_library(
     name = "iblt_factory",
     srcs = ["iblt_factory.py"],
-    type_checking = True,
     deps = [
         ":chunkers",
         ":iblt_tensor",
