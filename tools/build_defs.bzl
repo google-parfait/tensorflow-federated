@@ -30,11 +30,12 @@ def py_cpu_gpu_test(name, main = None, tags = [], **kwargs):
     """
     if main == None:
         main = name + ".py"
+
     py_test(
         name = name + "_cpu",
         main = main,
         tags = tags,
-        **({"type_checking": False} | kwargs)
+        **kwargs
     )
 
     native.test_suite(
