@@ -95,8 +95,7 @@ class ThreadPool {
 // threads won't arrive in deadlock because they form a DAG of dependencies and
 // are scheduled first-to-last. Introducing additional synchronization mechanism
 // between the work scheduled here needs to be _very_ careful.
-template <typename Func,
-          typename ReturnValue = typename std::result_of_t<Func()>>
+template <typename Func, typename ReturnValue = std::invoke_result_t<Func>>
 std::shared_future<ReturnValue> ThreadRun(Func lambda,
                                           ThreadPool* thread_pool = nullptr) {
   auto promise = std::make_unique<std::promise<ReturnValue>>();
