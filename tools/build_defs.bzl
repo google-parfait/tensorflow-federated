@@ -34,7 +34,7 @@ def py_cpu_gpu_test(name, main = None, tags = [], **kwargs):
         name = name + "_cpu",
         main = main,
         tags = tags,
-        **kwargs
+        **({"type_checking": False} | kwargs)
     )
 
     native.test_suite(
