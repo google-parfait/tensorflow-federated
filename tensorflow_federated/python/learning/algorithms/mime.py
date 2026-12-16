@@ -24,7 +24,7 @@ Breaking the centralized barrier for cross-device federated learning.
 
 import collections
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 import federated_language
 import numpy as np
@@ -66,259 +66,6 @@ def _choose_client_weight(weighting, has_non_finite_delta, num_examples):
       return tf.constant(1.0, tf.float32)
     else:
       raise ValueError(f'Unexpected weighting argument: {weighting}')
-
-
-def _build_client_update_fn_for_mime_lite(
-    model_fn: Callable[[], variable.VariableModel],
-    optimizer: optimizer_base.Optimizer,
-    client_weighting: client_weight_lib.ClientWeighting,
-    loop_implementation: loop_builder.LoopImplementation,
-):
-  """Builds the `tf_computation` for Mime Lite client training."""
-
-  @tensorflow_computation.tf_computation
-  def client_update_fn(global_optimizer_state, initial_weights, data):
-    model = model_fn()
-    dataset_reduce_fn = loop_builder.build_training_loop(
-        loop_implementation=loop_implementation
-    )
-    weight_tensor_specs = type_conversions.type_to_tf_tensor_specs(
-        model_weights_lib.weights_type_from_model(model)
-    )
-
-    @tf.function
-    def client_update(global_optimizer_state, initial_weights, data):
-      model_weights = model_weights_lib.ModelWeights.from_model(model)
-      tf.nest.map_structure(
-          lambda a, b: a.assign(b), model_weights, initial_weights
-      )
-
-      def full_gradient_reduce_fn(state, batch):
-        """Sums individual gradients, to be later divided by num_examples."""
-        gradient_sum, num_examples_sum = state
-        with tf.GradientTape() as tape:
-          output = model.forward_pass(batch, training=True)
-        if output.num_examples is None:
-          num_examples = tf.shape(output.predictions, out_type=tf.int64)[0]
-        else:
-          num_examples = tf.cast(output.num_examples, tf.int64)
-        # TODO: b/161529310 - We flatten and convert to tuple, as tf.data
-        # iterators would try to stack the tensors in list into a single tensor.
-        gradients = tuple(
-            tf.nest.flatten(tape.gradient(output.loss, model_weights.trainable))
-        )
-        gradient_sum = tf.nest.map_structure(
-            lambda g_sum, g: g_sum + g * tf.cast(num_examples, g.dtype),
-            gradient_sum,
-            gradients,
-        )
-        num_examples_sum += num_examples
-        return gradient_sum, num_examples_sum
-
-      def initial_state_for_full_gradient_reduce_fn():
-        initial_gradient_sum = tf.nest.map_structure(
-            lambda spec: tf.zeros(spec.shape, spec.dtype),
-            tuple(tf.nest.flatten(weight_tensor_specs.trainable)),
-        )
-        initial_num_examples_sum = tf.constant(0, tf.int64)
-        return initial_gradient_sum, initial_num_examples_sum
-
-      full_gradient, num_examples = dataset_reduce_fn(
-          full_gradient_reduce_fn,
-          data,
-          initial_state_for_full_gradient_reduce_fn,
-      )
-      # Compute the average gradient.
-      full_gradient = tf.nest.map_structure(
-          lambda g: tf.math.divide_no_nan(g, tf.cast(num_examples, g.dtype)),
-          full_gradient,
-      )
-
-      # Resets the local model variables, including metrics states, as we are
-      # not interested in metrics based on the full gradient evaluation, only
-      # from the subsequent training.
-      model.reset_metrics()
-
-      def train_reduce_fn(state, batch):
-        with tf.GradientTape() as tape:
-          output = model.forward_pass(batch, training=True)
-        gradients = tape.gradient(output.loss, model_weights.trainable)
-        # Mime Lite keeps optimizer state unchanged during local training.
-        _, updated_weights = optimizer.next(
-            global_optimizer_state, model_weights.trainable, gradients
-        )
-        tf.nest.map_structure(
-            lambda a, b: a.assign(b), model_weights.trainable, updated_weights
-        )
-        return state
-
-      # Performs local training, updating `tf.Variable`s in `model_weights`.
-      initial_state_fn = lambda: tf.zeros(shape=[0])
-      dataset_reduce_fn(train_reduce_fn, data, initial_state_fn)
-
-      client_weights_delta = tf.nest.map_structure(
-          tf.subtract, initial_weights.trainable, model_weights.trainable
-      )
-      model_output = model.report_local_unfinalized_metrics()
-
-      # TODO: b/122071074 - Consider moving this functionality into aggregation.
-      client_weights_delta, has_non_finite_delta = (
-          tensor_utils.zero_all_if_any_non_finite(client_weights_delta)
-      )
-      client_weight = _choose_client_weight(
-          client_weighting, has_non_finite_delta, num_examples
-      )
-      model_output[model_delta_client_work.NUM_NON_FINITE_CLIENTS_KEY] = (
-          tf.cast(has_non_finite_delta, tf.int32)
-      )
-      return (
-          client_works.ClientResult(
-              update=client_weights_delta, update_weight=client_weight
-          ),
-          model_output,
-          full_gradient,
-      )
-
-    return client_update(global_optimizer_state, initial_weights, data)
-
-  return client_update_fn
-
-
-def _build_mime_lite_client_work(
-    model_fn: Callable[[], variable.VariableModel],
-    optimizer: optimizer_base.Optimizer,
-    client_weighting: client_weight_lib.ClientWeighting,
-    full_gradient_aggregator: Optional[
-        factory.WeightedAggregationFactory
-    ] = None,
-    metrics_aggregator: Optional[types.MetricsAggregatorType] = None,
-    loop_implementation: loop_builder.LoopImplementation = loop_builder.LoopImplementation.DATASET_REDUCE,
-) -> client_works.ClientWorkProcess:
-  """Creates a `ClientWorkProcess` for Mime Lite.
-
-  Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`. This method must *not* capture
-      TensorFlow tensors or variables and use them. The model must be
-      constructed entirely from scratch on each invocation, returning the same
-      pre-constructed model each call will result in an error.
-    optimizer: A `tff.learning.optimizers.Optimizer` which will be used for both
-      creating and updating a global optimizer state, as well as optimization at
-      clients given the global state, which is fixed during the optimization.
-    client_weighting: A member of `tff.learning.ClientWeighting` that specifies
-      a built-in weighting method.
-    full_gradient_aggregator: An optional
-      `tff.aggregators.WeightedAggregationFactory` used to aggregate the full
-      gradients on client datasets. If `None`, this is set to
-      `tff.aggregators.MeanFactory`.
-    metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
-      `tff.learning.metrics.sum_then_finalize`.
-    loop_implementation: Changes the implementation of the training loop
-      generated. See `tff.learning.LoopImplementation` for more details.
-
-  Returns:
-    A `ClientWorkProcess`.
-  """
-  py_typecheck.check_type(optimizer, optimizer_base.Optimizer)
-  py_typecheck.check_type(client_weighting, client_weight_lib.ClientWeighting)
-  if full_gradient_aggregator is None:
-    full_gradient_aggregator = mean.MeanFactory()
-  py_typecheck.check_type(
-      full_gradient_aggregator, factory.WeightedAggregationFactory
-  )
-  if metrics_aggregator is None:
-    metrics_aggregator = metric_aggregator.sum_then_finalize
-
-  with tf.Graph().as_default():
-    # Wrap model construction in a graph to avoid polluting the global context
-    # with variables created for this model.
-    model = model_fn()
-    metrics_aggregation_fn = metrics_aggregator(
-        model_delta_client_work.augment_metric_finalizers(
-            model.metric_finalizers()
-        ),
-    )
-  element_type = tensorflow_types.to_type(model.input_spec)
-  data_type = federated_language.SequenceType(element_type)
-  weights_type = model_weights_lib.weights_type_from_model(model)
-  weight_tensor_specs = type_conversions.type_to_tf_tensor_specs(weights_type)
-
-  full_gradient_aggregator = full_gradient_aggregator.create(  # pyrefly: ignore[bad-assignment]
-      weights_type.trainable, federated_language.TensorType(np.float32)
-  )
-
-  @federated_language.federated_computation
-  def init_fn():
-    specs = weight_tensor_specs.trainable
-    optimizer_state = federated_language.federated_eval(
-        tensorflow_computation.tf_computation(
-            lambda: optimizer.initialize(specs)
-        ),
-        federated_language.SERVER,
-    )
-    aggregator_state = full_gradient_aggregator.initialize()  # pyrefly: ignore[missing-attribute]
-    return federated_language.federated_zip((optimizer_state, aggregator_state))
-
-  client_update_fn = _build_client_update_fn_for_mime_lite(
-      model_fn,
-      optimizer,
-      client_weighting,
-      loop_implementation=loop_implementation,
-  )
-
-  @tensorflow_computation.tf_computation(
-      init_fn.type_signature.result.member[0], weights_type.trainable
-  )
-  def update_optimizer_state(state, aggregate_gradient):
-    whimsy_weights = tf.nest.map_structure(
-        lambda g: tf.zeros(g.shape, g.dtype), aggregate_gradient
-    )
-    updated_state, _ = optimizer.next(state, whimsy_weights, aggregate_gradient)
-    return updated_state
-
-  @federated_language.federated_computation(
-      init_fn.type_signature.result,
-      federated_language.FederatedType(
-          weights_type, federated_language.CLIENTS
-      ),
-      federated_language.FederatedType(data_type, federated_language.CLIENTS),
-  )
-  def next_fn(state, weights, client_data):
-    optimizer_state, aggregator_state = state
-    optimizer_state_at_clients = federated_language.federated_broadcast(
-        optimizer_state
-    )
-    client_result, model_outputs, full_gradient = (
-        federated_language.federated_map(
-            client_update_fn, (optimizer_state_at_clients, weights, client_data)
-        )
-    )
-    full_gradient_agg_output = full_gradient_aggregator.next(  # pyrefly: ignore[missing-attribute]
-        aggregator_state, full_gradient, client_result.update_weight
-    )
-    updated_optimizer_state = federated_language.federated_map(
-        update_optimizer_state,
-        (optimizer_state, full_gradient_agg_output.result),
-    )
-
-    new_state = federated_language.federated_zip(
-        (updated_optimizer_state, full_gradient_agg_output.state)
-    )
-    train_metrics = metrics_aggregation_fn(model_outputs)
-    measurements = federated_language.federated_zip(
-        collections.OrderedDict(train=train_metrics)
-    )
-    return measured_process.MeasuredProcessOutput(
-        new_state, client_result, measurements
-    )
-
-  return client_works.ClientWorkProcess(init_fn, next_fn)
 
 
 def _build_functional_client_update_fn_for_mime_lite(
@@ -520,12 +267,10 @@ def _build_mime_lite_functional_client_work(
       gradients on client datasets. If `None`, this is set to
       `tff.aggregators.MeanFactory`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics. If `None`, this is set to
       `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
@@ -643,9 +388,7 @@ def _build_mime_lite_functional_client_work(
 
 
 def _build_scheduled_mime_lite_client_work(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     learning_rate_fn: Callable[[int], float],
     optimizer: optimizer_base.Optimizer,
     client_weighting: client_weight_lib.ClientWeighting,
@@ -658,13 +401,7 @@ def _build_scheduled_mime_lite_client_work(
   """Creates `ClientWorkProcess` for Mimelite with learning rate schedule.
 
   Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of a
-      `tff.learning.models.FunctionalModel`. When passing a callable, the
-      callable must *not* capture TensorFlow tensors or variables and use them.
-      The model must be constructed entirely from scratch on each invocation,
-      returning the same pre-constructed model each call will result in an
-      error.
+    model_fn: An instance of a `tff.learning.models.FunctionalModel`.
     learning_rate_fn: A callable accepting an integer round number and returning
       a float to be used as a learning rate for the optimizer.
     optimizer: A `tff.learning.optimizers.Optimizer` which will be used for both
@@ -677,12 +414,10 @@ def _build_scheduled_mime_lite_client_work(
       gradients on client datasets. If `None`, this is set to
       `tff.aggregators.MeanFactory`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics. If `None`, this is set to
       `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
@@ -690,30 +425,20 @@ def _build_scheduled_mime_lite_client_work(
   Returns:
     A `ClientWorkProcess`.
   """
-  if callable(model_fn):
-    client_work = _build_mime_lite_client_work(
-        model_fn,
-        optimizer,
-        client_weighting,
-        full_gradient_aggregator,
-        metrics_aggregator,
-        loop_implementation=loop_implementation,
-    )
-  elif isinstance(model_fn, functional.FunctionalModel):
-    client_work = _build_mime_lite_functional_client_work(
-        model_fn,
-        optimizer,
-        client_weighting,
-        full_gradient_aggregator,
-        metrics_aggregator,
-        loop_implementation=loop_implementation,
-    )
-  else:
+  if not isinstance(model_fn, functional.FunctionalModel):
     raise TypeError(
-        'When `model_fn` is not a callable, it must be an instance'
+        '`model_fn` must be an instance'
         ' of tff.learning.models.FunctionalModel. Instead got a: '
         f'{type(model_fn)}'
     )
+  client_work = _build_mime_lite_functional_client_work(
+      model_fn,
+      optimizer,
+      client_weighting,
+      full_gradient_aggregator,
+      metrics_aggregator,
+      loop_implementation=loop_implementation,
+  )
 
   federated_mime_state_type, federated_weights_type, federated_data_type = (  # pyrefly: ignore[not-iterable]
       client_work.next.type_signature.parameter
@@ -773,9 +498,7 @@ def _build_scheduled_mime_lite_client_work(
 
 
 def build_weighted_mime_lite(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     base_optimizer: optimizer_base.Optimizer,
     server_optimizer: optimizer_base.Optimizer = sgdm.build_sgdm(1.0),
     client_weighting: Optional[
@@ -846,13 +569,7 @@ def build_weighted_mime_lite(
   incurring additional computation and memory cost at clients.
 
   Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of a
-      `tff.learning.models.FunctionalModel`. When passing a callable, the
-      callable must *not* capture TensorFlow tensors or variables and use them.
-      The model must be constructed entirely from scratch on each invocation,
-      returning the same pre-constructed model each call will result in an
-      error.
+    model_fn: An instance of a `tff.learning.models.FunctionalModel`.
     base_optimizer: A `tff.learning.optimizers.Optimizer` which will be used for
       both creating and updating a global optimizer state, as well as
       optimization at clients given the global state, which is fixed during the
@@ -873,12 +590,10 @@ def build_weighted_mime_lite(
       gradients on client datasets. If `None`, this is set to
       `tff.aggregators.MeanFactory`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics. If `None`, this is set to
       `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
@@ -889,33 +604,19 @@ def build_weighted_mime_lite(
   py_typecheck.check_type(base_optimizer, optimizer_base.Optimizer)
   py_typecheck.check_type(server_optimizer, optimizer_base.Optimizer)
   py_typecheck.check_type(client_weighting, client_weight_lib.ClientWeighting)
-  if not callable(model_fn):
-    if not isinstance(model_fn, functional.FunctionalModel):
-      raise TypeError(
-          'If `model_fn` is not a callable, it must be an instance of '
-          f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
-      )
+  if not isinstance(model_fn, functional.FunctionalModel):
+    raise TypeError(
+        '`model_fn` must be an instance of '
+        f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
+    )
 
-    @tensorflow_computation.tf_computation
-    def initial_model_weights_fn():
-      trainable_weights, non_trainable_weights = model_fn.initial_weights
-      return model_weights_lib.ModelWeights(
-          tuple(tf.convert_to_tensor(w) for w in trainable_weights),
-          tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
-      )
-
-  else:
-
-    @tensorflow_computation.tf_computation
-    def initial_model_weights_fn():
-      model = model_fn()
-      if not isinstance(model, variable.VariableModel):
-        raise TypeError(
-            'When `model_fn` is a callable, it returns instances of'
-            ' tff.learning.models.VariableModel. Instead callable returned'
-            f' type: {type(model)}'
-        )
-      return model_weights_lib.ModelWeights.from_model(model)
+  @tensorflow_computation.tf_computation
+  def initial_model_weights_fn():
+    trainable_weights, non_trainable_weights = model_fn.initial_weights
+    return model_weights_lib.ModelWeights(
+        tuple(tf.convert_to_tensor(w) for w in trainable_weights),
+        tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
+    )
 
   model_weights_type = initial_model_weights_fn.type_signature.result
   if model_distributor is None:
@@ -933,30 +634,14 @@ def build_weighted_mime_lite(
       full_gradient_aggregator, factory.WeightedAggregationFactory
   )
 
-  if callable(model_fn):
-    client_work = _build_mime_lite_client_work(
-        model_fn=model_fn,
-        optimizer=base_optimizer,
-        client_weighting=client_weighting,  # pyrefly: ignore[bad-argument-type]
-        full_gradient_aggregator=full_gradient_aggregator,
-        metrics_aggregator=metrics_aggregator,
-        loop_implementation=loop_implementation,
-    )
-  elif isinstance(model_fn, functional.FunctionalModel):
-    client_work = _build_mime_lite_functional_client_work(
-        model=model_fn,
-        optimizer=base_optimizer,
-        client_weighting=client_weighting,  # pyrefly: ignore[bad-argument-type]
-        full_gradient_aggregator=full_gradient_aggregator,
-        metrics_aggregator=metrics_aggregator,
-        loop_implementation=loop_implementation,
-    )
-  else:
-    raise TypeError(
-        'When `model_fn` is not a callable, it must be an instance'
-        ' of tff.learning.models.FunctionalModel. Instead got a: '
-        f'{type(model_fn)}'
-    )
+  client_work = _build_mime_lite_functional_client_work(
+      model=model_fn,
+      optimizer=base_optimizer,
+      client_weighting=client_weighting,  # pyrefly: ignore[bad-argument-type]
+      full_gradient_aggregator=full_gradient_aggregator,
+      metrics_aggregator=metrics_aggregator,
+      loop_implementation=loop_implementation,
+  )
   finalizer = apply_optimizer_finalizer.build_apply_optimizer_finalizer(
       server_optimizer, model_weights_type
   )
@@ -970,7 +655,7 @@ def build_weighted_mime_lite(
 
 
 def build_unweighted_mime_lite(
-    model_fn: Callable[[], variable.VariableModel],
+    model_fn: functional.FunctionalModel,
     base_optimizer: optimizer_base.Optimizer,
     server_optimizer: optimizer_base.Optimizer = sgdm.build_sgdm(1.0),
     model_distributor: Optional[distributors.DistributionProcess] = None,
@@ -1037,11 +722,7 @@ def build_unweighted_mime_lite(
   incurring additional computation and memory cost at clients.
 
   Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`. This method must *not* capture
-      TensorFlow tensors or variables and use them. The model must be
-      constructed entirely from scratch on each invocation, returning the same
-      pre-constructed model each call will result in an error.
+    model_fn: An instance of a `tff.learning.models.FunctionalModel`.
     base_optimizer: A `tff.learning.optimizers.Optimizer` which will be used for
       both creating and updating a global optimizer state, as well as
       optimization at clients given the global state, which is fixed during the
@@ -1059,12 +740,10 @@ def build_unweighted_mime_lite(
       gradients on client datasets. If `None`, this is set to
       `tff.aggregators.UnweightedMeanFactory`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics. If `None`, this is set to
       `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
@@ -1099,9 +778,7 @@ def build_unweighted_mime_lite(
 
 
 def build_mime_lite_with_optimizer_schedule(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     learning_rate_fn: Callable[[int], float],
     base_optimizer: optimizer_base.Optimizer,
     server_optimizer: optimizer_base.Optimizer = sgdm.build_sgdm(1.0),
@@ -1173,13 +850,7 @@ def build_mime_lite_with_optimizer_schedule(
   incurring additional computation and memory cost at clients.
 
   Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of a
-      `tff.learning.models.FunctionalModel`. When passing a callable, the
-      callable must *not* capture TensorFlow tensors or variables and use them.
-      The model must be constructed entirely from scratch on each invocation,
-      returning the same pre-constructed model each call will result in an
-      error.
+    model_fn: An instance of a `tff.learning.models.FunctionalModel`.
     learning_rate_fn: A callable accepting an integer round number and returning
       a float to be used as a learning rate for the optimizer.
       `learning_rate_fn` must be serializable by Tensorflow (e.g. via
@@ -1204,12 +875,10 @@ def build_mime_lite_with_optimizer_schedule(
       gradients on client datasets. If `None`, this is set to
       `tff.aggregators.MeanFactory`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics. If `None`, this is set to
       `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
@@ -1220,33 +889,19 @@ def build_mime_lite_with_optimizer_schedule(
   py_typecheck.check_type(base_optimizer, optimizer_base.Optimizer)
   py_typecheck.check_type(server_optimizer, optimizer_base.Optimizer)
   py_typecheck.check_type(client_weighting, client_weight_lib.ClientWeighting)
-  if not callable(model_fn):
-    if not isinstance(model_fn, functional.FunctionalModel):
-      raise TypeError(
-          'If `model_fn` is not a callable, it must be an instance of '
-          f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
-      )
+  if not isinstance(model_fn, functional.FunctionalModel):
+    raise TypeError(
+        '`model_fn` must be an instance of '
+        f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
+    )
 
-    @tensorflow_computation.tf_computation
-    def initial_model_weights_fn():
-      trainable_weights, non_trainable_weights = model_fn.initial_weights
-      return model_weights_lib.ModelWeights(
-          tuple(tf.convert_to_tensor(w) for w in trainable_weights),
-          tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
-      )
-
-  else:
-
-    @tensorflow_computation.tf_computation
-    def initial_model_weights_fn():
-      model = model_fn()
-      if not isinstance(model, variable.VariableModel):
-        raise TypeError(
-            'When `model_fn` is a callable, it returns instances of'
-            ' tff.learning.models.VariableModel. Instead callable returned'
-            f' type: {type(model)}'
-        )
-      return model_weights_lib.ModelWeights.from_model(model)
+  @tensorflow_computation.tf_computation
+  def initial_model_weights_fn():
+    trainable_weights, non_trainable_weights = model_fn.initial_weights
+    return model_weights_lib.ModelWeights(
+        tuple(tf.convert_to_tensor(w) for w in trainable_weights),
+        tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
+    )
 
   model_weights_type = initial_model_weights_fn.type_signature.result
   if model_distributor is None:

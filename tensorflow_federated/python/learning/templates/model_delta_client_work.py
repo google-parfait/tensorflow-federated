@@ -20,7 +20,7 @@ implementation of the generalized FedAvg algorithm implemented in
 """
 
 import collections
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import federated_language
@@ -54,9 +54,8 @@ def augment_metric_finalizers(metric_finalizers):
   the metrics aggregation pipeline.
 
   Args:
-    metric_finalizers: Either an `OrderedDict` of metric name to finalizer (for
-      `VariableModel`) or a callable `finalize_metrics` function (for
-      `FunctionalModel`).
+    metric_finalizers: Either an `OrderedDict` of metric name to finalizer or a
+      callable `finalize_metrics` function (for `FunctionalModel`).
 
   Returns:
     Augmented metric finalizers with system metric entries added.
@@ -83,119 +82,6 @@ def augment_metric_finalizers(metric_finalizers):
     return metric_finalizers
 
 
-# TODO: b/213433744 - Make this method private.
-def build_model_delta_update_with_tff_optimizer(
-    model_fn: Callable[[], variable.VariableModel],
-    *,
-    weighting: client_weight_lib.ClientWeighting,
-    loop_implementation: loop_builder.LoopImplementation,
-):
-  """Creates client update logic in FedAvg using a TFF optimizer.
-
-  Args:
-    model_fn: A no-arg callable returning a `tff.learning.models.VariableModel`.
-    weighting: A `tff.learning.ClientWeighting` value.
-    loop_implementation: Changes the implementation of the training loop
-      generated. See `tff.learning.LoopImplementation` for more details.
-
-  Returns:
-    A `tf.function`.
-  """
-  if loop_implementation == loop_builder.LoopImplementation.TENSOR_SCAN:
-    raise TypeError(
-        '`LoopImplementation.TENSOR_SCAN` requires a '
-        '`tff.learning.models.FunctionalModel`. Got a callable `model_fn`.'
-    )
-  model = model_fn()
-  dataset_reduce_fn = loop_builder.build_training_loop(
-      loop_implementation=loop_implementation
-  )
-
-  @tf.function
-  def client_update(optimizer, initial_weights, data, optimizer_hparams=None):
-    model_weights = model_weights_lib.ModelWeights.from_model(model)
-    tf.nest.map_structure(
-        lambda a, b: a.assign(b), model_weights, initial_weights
-    )
-
-    def reduce_fn(state, batch):
-      """Trains a `tff.learning.models.VariableModel` on a batch of data."""
-      num_examples_sum, optimizer_state = state
-      with tf.GradientTape() as tape:
-        output = model.forward_pass(batch, training=True)
-
-      gradients = tape.gradient(output.loss, model_weights.trainable)
-      optimizer_state, updated_weights = optimizer.next(
-          optimizer_state,
-          tuple(tf.nest.flatten(model_weights.trainable)),
-          tuple(tf.nest.flatten(gradients)),
-      )
-      updated_weights = tf.nest.pack_sequence_as(
-          model_weights.trainable, updated_weights
-      )
-      tf.nest.map_structure(
-          lambda a, b: a.assign(b), model_weights.trainable, updated_weights
-      )
-
-      if output.num_examples is None:
-        num_examples_sum += tf.shape(output.predictions, out_type=tf.int64)[0]
-      else:
-        num_examples_sum += tf.cast(output.num_examples, tf.int64)
-
-      return num_examples_sum, optimizer_state
-
-    def initial_state_for_reduce_fn():
-      initial_num_examples = tf.zeros(shape=[], dtype=tf.int64)
-      # TODO: b/161529310 - We flatten and convert the trainable specs to tuple,
-      # as "for batch in data:" pattern would try to stack the tensors in list.
-      trainable_tensor_specs = tf.nest.map_structure(
-          lambda v: tf.TensorSpec(v.shape, v.dtype),
-          tuple(tf.nest.flatten(model_weights.trainable)),
-      )
-      # TODO: b/245968233 - Reduce to a single `initialize` call once TFF
-      # optimizers can inject hyperparameters upon initialization.
-      optimizer_state = optimizer.initialize(trainable_tensor_specs)
-      if optimizer_hparams is not None:
-        optimizer_state = optimizer.set_hparams(
-            optimizer_state, optimizer_hparams
-        )
-      return (initial_num_examples, optimizer_state)
-
-    num_examples, _ = dataset_reduce_fn(
-        reduce_fn, data, initial_state_for_reduce_fn
-    )
-    client_update = tf.nest.map_structure(
-        tf.subtract, initial_weights.trainable, model_weights.trainable
-    )
-    # TODO: b/122071074 - Consider moving this functionality into
-    # federated_language.federated_mean?
-    client_update, has_non_finite_delta = (
-        tensor_utils.zero_all_if_any_non_finite(client_update)
-    )
-    # If there are any non-finite model weights values, we set the
-    # `client_weight` to zero so that this client does not contribute to the
-    # aggregated model deltas at the server. We also reset the client local
-    # metrics via `model.reset_metrics()`, so that these non-finite training
-    # metrics are excluded from the aggregated metrics at the server.
-    client_weight = _choose_client_weight(
-        weighting, has_non_finite_delta, num_examples
-    )
-    if has_non_finite_delta > 0:
-      model.reset_metrics()
-    model_output = model.report_local_unfinalized_metrics()
-    model_output[NUM_NON_FINITE_CLIENTS_KEY] = tf.cast(
-        has_non_finite_delta, tf.int32
-    )
-    return (
-        client_works.ClientResult(
-            update=client_update, update_weight=client_weight
-        ),
-        model_output,
-    )
-
-  return client_update
-
-
 def _choose_client_weight(weighting, has_non_finite_delta, num_examples):
   if has_non_finite_delta > 0:
     return tf.constant(0.0, tf.float32)
@@ -206,120 +92,6 @@ def _choose_client_weight(weighting, has_non_finite_delta, num_examples):
       return tf.constant(1.0, tf.float32)
     else:
       raise ValueError(f'Unexpected weighting argument: {weighting}')
-
-
-def build_model_delta_client_work(
-    model_fn: Callable[[], variable.VariableModel],
-    optimizer: optimizer_base.Optimizer,
-    client_weighting: client_weight_lib.ClientWeighting,
-    metrics_aggregator: Optional[types.MetricsAggregatorType] = None,
-    *,
-    loop_implementation: loop_builder.LoopImplementation = loop_builder.LoopImplementation.DATASET_REDUCE,
-) -> client_works.ClientWorkProcess:
-  """Creates a `ClientWorkProcess` for federated averaging.
-
-  Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`. This method must *not* capture
-      TensorFlow tensors or variables and use them. The model must be
-      constructed entirely from scratch on each invocation, returning the same
-      pre-constructed model each call will result in an error.
-    optimizer: A `tff.learning.optimizers.Optimizer`.
-    client_weighting:  A `tff.learning.ClientWeighting` value.
-    metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) returns a
-      `federated_language.Computation` for aggregating the unfinalized metrics.
-      If `None`, this is set to `tff.learning.metrics.sum_then_finalize`.
-    loop_implementation: Changes the implementation of the training loop
-      generated. See `tff.learning.LoopImplementation` for more details.
-
-  Returns:
-    A `ClientWorkProcess`.
-  """
-  if loop_implementation == loop_builder.LoopImplementation.TENSOR_SCAN:
-    raise TypeError(
-        '`LoopImplementation.TENSOR_SCAN` requires a '
-        '`tff.learning.models.FunctionalModel`. Got a callable `model_fn`.'
-    )
-  py_typecheck.check_type(client_weighting, client_weight_lib.ClientWeighting)
-
-  if metrics_aggregator is None:
-    metrics_aggregator = aggregator.sum_then_finalize
-
-  with tf.Graph().as_default():
-    # Wrap model construction in a graph to avoid polluting the global context
-    # with variables created for this model.
-    model = model_fn()
-    finalizers = augment_metric_finalizers(model.metric_finalizers())
-    metrics_aggregation_fn = metrics_aggregator(finalizers)
-  element_type = tensorflow_types.to_type(model.input_spec)
-  data_type = federated_language.SequenceType(element_type)
-  weights_type = model_weights_lib.weights_type_from_model(model)
-
-  # We initialize the optimizer for the purposes of extracting its
-  # hyperparameters, using a "whimsy" spec.
-  whimsy_specs = tf.TensorSpec(shape=(), dtype=tf.float32)
-  whimsy_opt_state = optimizer.initialize(whimsy_specs)
-  initial_hparams = optimizer.get_hparams(whimsy_opt_state)
-
-  @federated_language.federated_computation
-  def init_fn():
-    return federated_language.federated_value(
-        initial_hparams, federated_language.SERVER
-    )
-
-  state_type = init_fn.type_signature.result.member
-  # In this case, the state is exactly equal to the hyperparameters being
-  # used by the underlying optimizer, so their type is the same.
-  hparams_type = state_type
-
-  @tensorflow_computation.tf_computation(state_type)
-  def get_hparams_fn(state):
-    return state
-
-  @tensorflow_computation.tf_computation(state_type, hparams_type)
-  def set_hparams_fn(state, hparams):
-    del state
-    return hparams
-
-  @tensorflow_computation.tf_computation(state_type, weights_type, data_type)
-  def client_update_computation(state, initial_model_weights, dataset):
-    optimizer_hparams = state
-    client_update = build_model_delta_update_with_tff_optimizer(
-        model_fn=model_fn,
-        weighting=client_weighting,
-        loop_implementation=loop_implementation,
-    )
-    return client_update(
-        optimizer, initial_model_weights, dataset, optimizer_hparams
-    )
-
-  @federated_language.federated_computation(
-      init_fn.type_signature.result,
-      federated_language.FederatedType(
-          weights_type, federated_language.CLIENTS
-      ),
-      federated_language.FederatedType(data_type, federated_language.CLIENTS),
-  )
-  def next_fn(state, weights, client_data):
-    state_at_clients = federated_language.federated_broadcast(state)
-    client_result, model_outputs = federated_language.federated_map(
-        client_update_computation, (state_at_clients, weights, client_data)
-    )
-    train_metrics = metrics_aggregation_fn(model_outputs)
-    measurements = federated_language.federated_zip(
-        collections.OrderedDict(train=train_metrics)
-    )
-    return measured_process.MeasuredProcessOutput(
-        state, client_result, measurements
-    )
-
-  return client_works.ClientWorkProcess(
-      init_fn,
-      next_fn,
-      get_hparams_fn=get_hparams_fn,
-      set_hparams_fn=set_hparams_fn,
-  )
 
 
 def build_functional_model_delta_update(
@@ -455,8 +227,7 @@ def build_functional_model_delta_client_work(
 ) -> client_works.ClientWorkProcess:
   """Creates a `ClientWorkProcess` for federated averaging.
 
-  This differs from `tff.learning.templates.build_model_delta_client_work` in
-  that it only accepts `tff.learning.models.FunctionalModel` and
+  This accepts `tff.learning.models.FunctionalModel` and
   `tff.learning.optimizers.Optimizer` type arguments, resulting in TensorFlow
   graphs that do not contain `tf.Variable` operations.
 
@@ -466,7 +237,7 @@ def build_functional_model_delta_client_work(
       optimization.
     client_weighting:  A `tff.learning.ClientWeighting` value.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and returns a
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and returns a
       `federated_language.Computation` for aggregating the unfinalized metrics.
       If `None`, this is set to `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop

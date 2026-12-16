@@ -14,8 +14,8 @@
 """An implementation of stateful federated evaluation."""
 
 import collections
-from collections.abc import Callable, Mapping
-from typing import Optional, Union
+from collections.abc import Mapping
+from typing import Optional
 
 import federated_language
 import tensorflow as tf
@@ -23,7 +23,6 @@ import tensorflow as tf
 from tensorflow_federated.python.aggregators import mean
 from tensorflow_federated.python.common_libs import py_typecheck
 from tensorflow_federated.python.core.environments.tensorflow_frontend import tensorflow_computation
-from tensorflow_federated.python.core.environments.tensorflow_frontend import tensorflow_types
 from tensorflow_federated.python.core.templates import aggregation_process
 from tensorflow_federated.python.core.templates import measured_process
 from tensorflow_federated.python.learning import loop_builder
@@ -38,82 +37,6 @@ from tensorflow_federated.python.learning.templates import finalizers
 from tensorflow_federated.python.learning.templates import learning_process
 
 _AggregationProcess = aggregation_process.AggregationProcess
-
-
-def _build_local_evaluation(
-    model_fn: Callable[[], variable.VariableModel],
-    model_weights_type: federated_language.StructType,
-    batch_type: federated_language.Type,
-    loop_implementation: loop_builder.LoopImplementation,
-) -> federated_language.framework.Computation:
-  """Builds the local TFF computation for evaluation of the given model.
-
-  This produces an unplaced function that evaluates a
-  `tff.learning.models.VariableModel`
-  on a `tf.data.Dataset`. This function can be mapped to placed data, i.e.
-  is mapped to client placed data in `build_federated_evaluation`.
-
-  The TFF type notation for the returned computation is:
-
-  ```
-  (<M, D*> → <local_outputs=N, num_examples=tf.int64>)
-  ```
-
-  Where `M` is the model weights type structure, `D` is the type structure of a
-  single data point, and `N` is the type structure of the local metrics.
-
-  Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`.
-    model_weights_type: The `federated_language.Type` of the model parameters
-      that will be used to initialize the model during evaluation.
-    batch_type: The type of one entry in the dataset.
-    loop_implementation: Changes the implementation of the training loop
-      generated. See `tff.learning.LoopImplementation` for more details.
-
-  Returns:
-    A federated computation (an instance of `federated_language.Computation`)
-    that accepts
-    model parameters and sequential data, and returns the evaluation metrics.
-  """
-
-  @tensorflow_computation.tf_computation(
-      model_weights_type, federated_language.SequenceType(batch_type)
-  )
-  @tf.function
-  def client_eval(incoming_model_weights, dataset):
-    """Returns local outputs after evaluating `model_weights` on `dataset`."""
-    with tf.init_scope():
-      model = model_fn()
-    model_weights = model_weights_lib.ModelWeights.from_model(model)
-    tf.nest.map_structure(
-        lambda v, t: v.assign(t), model_weights, incoming_model_weights
-    )
-
-    def reduce_fn(num_examples, batch):
-      model_output = model.forward_pass(batch, training=False)
-      if model_output.num_examples is None:
-        # Compute shape from the size of the predictions if model didn't use the
-        # batch size.
-        return (
-            num_examples
-            + tf.shape(model_output.predictions, out_type=tf.int64)[0]
-        )
-      else:
-        return num_examples + tf.cast(model_output.num_examples, tf.int64)
-
-    dataset_reduce_fn = loop_builder.build_training_loop(
-        loop_implementation=loop_implementation
-    )
-    num_examples = dataset_reduce_fn(
-        reduce_fn, dataset, lambda: tf.zeros([], dtype=tf.int64)
-    )
-    model_output = model.report_local_unfinalized_metrics()
-    return collections.OrderedDict(
-        local_outputs=model_output, num_examples=num_examples
-    )
-
-  return client_eval
 
 
 def _build_functional_local_evaluation(
@@ -196,97 +119,6 @@ def _build_functional_local_evaluation(
     return unfinalized_metrics
 
   return local_eval
-
-
-def _build_fed_eval_client_work(
-    model_fn: Callable[[], variable.VariableModel],
-    metrics_aggregation_process: Optional[_AggregationProcess],
-    model_weights_type: federated_language.StructType,
-    loop_implementation: loop_builder.LoopImplementation,
-) -> client_works.ClientWorkProcess:
-  """Builds a `ClientWorkProcess` that performs model evaluation at clients."""
-
-  if loop_implementation == loop_builder.LoopImplementation.TENSOR_SCAN:
-    raise TypeError(
-        '`LoopImplementation.TENSOR_SCAN` requires a '
-        '`tff.learning.models.FunctionalModel`. Got a callable `model_fn`.'
-    )
-
-  def _tensor_type_from_tensor_like(x):
-    x_as_tensor = tf.convert_to_tensor(x)
-    return tensorflow_types.to_type((x_as_tensor.dtype, x_as_tensor.shape))
-
-  with tf.Graph().as_default():
-    model = model_fn()
-    batch_type = tensorflow_types.to_type(model.input_spec)
-    if metrics_aggregation_process is None:
-      unfinalized_metrics = model.report_local_unfinalized_metrics()
-      unfinalized_metrics_spec = tf.nest.map_structure(
-          _tensor_type_from_tensor_like, unfinalized_metrics
-      )
-
-  if metrics_aggregation_process is None:
-    # TODO: b/319261270 - Avoid the need for inferring types here, if possible.
-    metrics_finalizers = model.metric_finalizers()
-    unfinalized_metrics_type = federated_language.StructWithPythonType(
-        unfinalized_metrics_spec, collections.OrderedDict  # pyrefly: ignore[unbound-name]
-    )
-    factory = sum_aggregation_factory.SumThenFinalizeFactory(metrics_finalizers)
-    metrics_aggregation_process = factory.create(unfinalized_metrics_type)
-  else:
-    py_typecheck.check_type(
-        metrics_aggregation_process,
-        _AggregationProcess,
-        'metrics_aggregation_process',
-    )
-
-  @federated_language.federated_computation
-  def init_fn():
-    return metrics_aggregation_process.initialize()
-
-  client_update_computation = _build_local_evaluation(
-      model_fn,
-      model_weights_type,
-      batch_type,
-      loop_implementation=loop_implementation,
-  )
-
-  @federated_language.federated_computation(
-      init_fn.type_signature.result,
-      federated_language.FederatedType(
-          model_weights_type, federated_language.CLIENTS
-      ),
-      federated_language.FederatedType(
-          federated_language.SequenceType(batch_type),
-          federated_language.CLIENTS,
-      ),
-  )
-  def next_fn(state, model_weights, client_data):
-    model_outputs = federated_language.federated_map(
-        client_update_computation, (model_weights, client_data)
-    )
-    metrics_output = metrics_aggregation_process.next(
-        state, model_outputs.local_outputs
-    )
-    current_round_metrics, total_rounds_metrics = metrics_output.result
-    measurements = federated_language.federated_zip(
-        collections.OrderedDict(
-            eval=collections.OrderedDict(
-                current_round_metrics=current_round_metrics,
-                total_rounds_metrics=total_rounds_metrics,
-            )
-        )
-    )
-    # Return empty result as no model update will be performed for evaluation.
-    empty_client_result = federated_language.federated_value(
-        client_works.ClientResult(update=(), update_weight=()),
-        federated_language.CLIENTS,
-    )
-    return measured_process.MeasuredProcessOutput(
-        metrics_output.state, empty_client_result, measurements
-    )
-
-  return client_works.ClientWorkProcess(init_fn, next_fn)
 
 
 def _build_functional_fed_eval_client_work(
@@ -382,9 +214,7 @@ def _build_functional_fed_eval_client_work(
 
 
 def build_fed_eval(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     model_distributor: Optional[distributors.DistributionProcess] = None,
     metrics_aggregation_process: Optional[
         aggregation_process.AggregationProcess
@@ -429,13 +259,7 @@ def build_fed_eval(
   evaluation process.
 
   Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of a
-      `tff.learning.models.FunctionalModel`. When passing a callable, the
-      callable must *not* capture TensorFlow tensors or variables and use them.
-      The model must be constructed entirely from scratch on each invocation,
-      returning the same pre-constructed model each call will result in an
-      error.
+    model_fn: An instance of a `tff.learning.models.FunctionalModel`.
     model_distributor: An optional `tff.learning.templates.DistributionProcess`
       that broadcasts the model weights on the server to the clients. It must
       support the signature `(input_values@SERVER -> output_values@CLIENTS)` and
@@ -459,26 +283,19 @@ def build_fed_eval(
   Raises:
     TypeError: If any argument type mismatches.
   """
-  if not callable(model_fn):
-    if not isinstance(model_fn, functional.FunctionalModel):
-      raise TypeError(
-          'If `model_fn` is not a callable, it must be an instance '
-          f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
-      )
+  if not isinstance(model_fn, functional.FunctionalModel):
+    raise TypeError(
+        '`model_fn` must be an instance '
+        f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
+    )
 
-    @tensorflow_computation.tf_computation()
-    def initial_model_weights_fn():
-      trainable_weights, non_trainable_weights = model_fn.initial_weights
-      return model_weights_lib.ModelWeights(
-          tuple(tf.convert_to_tensor(w) for w in trainable_weights),
-          tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
-      )
-
-  else:
-
-    @tensorflow_computation.tf_computation()
-    def initial_model_weights_fn():
-      return model_weights_lib.ModelWeights.from_model(model_fn())
+  @tensorflow_computation.tf_computation()
+  def initial_model_weights_fn():
+    trainable_weights, non_trainable_weights = model_fn.initial_weights
+    return model_weights_lib.ModelWeights(
+        tuple(tf.convert_to_tensor(w) for w in trainable_weights),
+        tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
+    )
 
   model_weights_type = initial_model_weights_fn.type_signature.result
 
@@ -489,20 +306,12 @@ def build_fed_eval(
         model_distributor, distributors.DistributionProcess, 'model_distributor'
     )
 
-  if not callable(model_fn):
-    client_work = _build_functional_fed_eval_client_work(
-        model_fn,
-        metrics_aggregation_process,
-        model_weights_type,
-        loop_implementation=loop_implementation,
-    )
-  else:
-    client_work = _build_fed_eval_client_work(
-        model_fn,
-        metrics_aggregation_process,
-        model_weights_type,
-        loop_implementation=loop_implementation,
-    )
+  client_work = _build_functional_fed_eval_client_work(
+      model_fn,
+      metrics_aggregation_process,
+      model_weights_type,
+      loop_implementation=loop_implementation,
+  )
 
   client_work_result_type = federated_language.FederatedType(
       client_works.ClientResult(update=(), update_weight=()),

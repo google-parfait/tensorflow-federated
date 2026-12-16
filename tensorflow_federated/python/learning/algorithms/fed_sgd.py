@@ -23,7 +23,7 @@ Communication-Efficient Learning of Deep Networks from Decentralized Data
 
 import collections
 from collections.abc import Callable, Mapping
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 import federated_language
 import numpy as np
@@ -50,165 +50,6 @@ from tensorflow_federated.python.learning.templates import composers
 from tensorflow_federated.python.learning.templates import distributors
 from tensorflow_federated.python.learning.templates import learning_process
 from tensorflow_federated.python.learning.templates import model_delta_client_work
-
-
-def _build_client_update(
-    model: variable.VariableModel,
-    loop_implementation: loop_builder.LoopImplementation,
-):
-  """Creates client update logic for FedSGD.
-
-  Args:
-    model: A `tff.learning.models.VariableModel` used to compute gradients.
-    loop_implementation: Changes the implementation of the training loop
-      generated. See `tff.learning.LoopImplementation` for more details.
-
-  Returns:
-    A `tf.function`.
-  """
-  dataset_reduce_fn = loop_builder.build_training_loop(
-      loop_implementation=loop_implementation
-  )
-
-  @tf.function
-  def client_update(initial_weights, dataset):
-    model_weights = model_weights_lib.ModelWeights.from_model(model)
-    tf.nest.map_structure(
-        lambda a, b: a.assign(b), model_weights, initial_weights
-    )
-
-    def reduce_fn(state, batch):
-      """Runs forward_pass on batch and sums the weighted gradients."""
-      accumulated_gradients, num_examples_sum = state
-
-      with tf.GradientTape() as tape:
-        output = model.forward_pass(batch)
-      gradients = tape.gradient(
-          output.loss,
-          model_weights.trainable,
-          unconnected_gradients=tf.UnconnectedGradients.ZERO,
-      )
-      num_examples = tf.cast(output.num_examples, tf.float32)
-      accumulated_gradients = tuple(
-          accumulator + num_examples * gradient
-          for accumulator, gradient in zip(accumulated_gradients, gradients)
-      )
-
-      # We may be able to optimize the reduce function to avoid doubling the
-      # number of required variables here (e.g. keeping two copies of all
-      # gradients). If you're looking to optimize memory usage this might be a
-      # place to look.
-      return (accumulated_gradients, num_examples_sum + num_examples)
-
-    def _zero_initial_state():
-      """Create a tuple of (gradient accumulators, num examples)."""
-      return tuple(
-          tf.nest.map_structure(tf.zeros_like, model_weights.trainable)
-      ), tf.constant(0, dtype=tf.float32)
-
-    gradient_sums, num_examples_sum = dataset_reduce_fn(
-        reduce_fn, dataset, _zero_initial_state
-    )
-
-    # We now normalize to compute the average gradient over all examples.
-    average_gradient = tf.nest.map_structure(
-        lambda gradient: gradient / num_examples_sum, gradient_sums
-    )
-
-    model_output = model.report_local_unfinalized_metrics()
-    average_gradient, has_non_finite_delta = (
-        tensor_utils.zero_all_if_any_non_finite(average_gradient)
-    )
-    if has_non_finite_delta > 0:
-      client_weight = tf.constant(0.0)
-    else:
-      client_weight = num_examples_sum
-
-    model_output = collections.OrderedDict(model_output)
-    model_output[model_delta_client_work.NUM_NON_FINITE_CLIENTS_KEY] = tf.cast(
-        has_non_finite_delta, tf.int32
-    )
-
-    return (
-        client_works.ClientResult(
-            update=average_gradient, update_weight=client_weight
-        ),
-        model_output,
-    )
-
-  return client_update
-
-
-def _build_fed_sgd_client_work(
-    model_fn: Callable[[], variable.VariableModel],
-    metrics_aggregator: types.MetricsAggregatorType,
-    loop_implementation: loop_builder.LoopImplementation = loop_builder.LoopImplementation.DATASET_REDUCE,
-) -> client_works.ClientWorkProcess:
-  """Creates a `tff.learning.templates.ClientWorkProcess` for federated SGD.
-
-  Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`. This method must *not* capture
-      TensorFlow tensors or variables and use them. The model must be
-      constructed entirely from scratch on each invocation, returning the same
-      pre-constructed model each call will result in an error.
-    metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics.
-    loop_implementation: Changes the implementation of the training loop
-      generated. See `tff.learning.LoopImplementation` for more details.
-
-  Returns:
-    A `tff.learning.templates.ClientWorkProcess`.
-  """
-  with tf.Graph().as_default():
-    # Wrap model construction in a graph to avoid polluting the global context
-    # with variables created for this model.
-    model = model_fn()
-    metrics_aggregation_fn = metrics_aggregator(
-        model_delta_client_work.augment_metric_finalizers(
-            model.metric_finalizers()
-        ),
-    )
-  element_type = tensorflow_types.to_type(model.input_spec)
-  data_type = federated_language.SequenceType(element_type)
-  weights_type = model_weights_lib.weights_type_from_model(model)
-
-  @federated_language.federated_computation
-  def init_fn():
-    return federated_language.federated_value((), federated_language.SERVER)
-
-  @tensorflow_computation.tf_computation(weights_type, data_type)
-  def client_update_computation(initial_model_weights, dataset):
-    client_update = _build_client_update(
-        model_fn(), loop_implementation=loop_implementation
-    )
-    return client_update(initial_model_weights, dataset)
-
-  @federated_language.federated_computation(
-      init_fn.type_signature.result,
-      federated_language.FederatedType(
-          weights_type, federated_language.CLIENTS
-      ),
-      federated_language.FederatedType(data_type, federated_language.CLIENTS),
-  )
-  def next_fn(state, model_weights, client_data):
-    client_result, model_outputs = federated_language.federated_map(
-        client_update_computation, (model_weights, client_data)
-    )
-    train_metrics = metrics_aggregation_fn(model_outputs)
-    measurements = federated_language.federated_zip(
-        collections.OrderedDict(train=train_metrics)
-    )
-    return measured_process.MeasuredProcessOutput(
-        state, client_result, measurements
-    )
-
-  return client_works.ClientWorkProcess(init_fn, next_fn)
 
 
 def _build_functional_client_update(
@@ -333,19 +174,16 @@ def _build_functional_fed_sgd_client_work(
 ) -> client_works.ClientWorkProcess:
   """Creates a `tff.learning.templates.ClientWorkProcess` for federated SGD.
 
-  This differs from `_build_fed_sgd_client_work` in that it only accepts
-  `tff.learning.models.FunctionalModel`, resulting in TensorFlow
+  This accepts `tff.learning.models.FunctionalModel`, resulting in TensorFlow
   graphs that do not contain `tf.Variable` operations.
 
   Args:
     model: A `tff.learning.models.FunctionalModel` to train.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics.
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
 
@@ -410,9 +248,7 @@ DEFAULT_SERVER_OPTIMIZER_FN = sgdm.build_sgdm(learning_rate=0.1)
 
 
 def build_fed_sgd(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     server_optimizer_fn: optimizer_base.Optimizer = DEFAULT_SERVER_OPTIMIZER_FN,
     model_distributor: Optional[distributors.DistributionProcess] = None,
     model_aggregator: Optional[factory.WeightedAggregationFactory] = None,
@@ -459,13 +295,7 @@ def build_fed_sgd(
   2017](https://arxiv.org/abs/1602.05629).
 
   Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of a
-      `tff.learning.models.FunctionalModel`. When passing a callable, the
-      callable must *not* capture TensorFlow tensors or variables and use them.
-      The model must be constructed entirely from scratch on each invocation,
-      returning the same pre-constructed model each call will result in an
-      error.
+    model_fn: An instance of a `tff.learning.models.FunctionalModel`.
     server_optimizer_fn: A `tff.learning.optimizers.Optimizer` used to apply
       client updates to the server model.
     model_distributor: An optional `DistributionProcess` that distributes the
@@ -475,45 +305,29 @@ def build_fed_sgd(
       used to aggregate client updates on the server. If `None`, this is set to
       `tff.aggregators.MeanFactory`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics.
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
 
   Returns:
     A `tff.learning.templates.LearningProcess`.
   """
-  if not isinstance(model_fn, Callable):
-    if not isinstance(model_fn, functional.FunctionalModel):
-      raise TypeError(
-          'If `model_fn` is not a callable, it must be an instance of '
-          f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
-      )
+  if not isinstance(model_fn, functional.FunctionalModel):
+    raise TypeError(
+        '`model_fn` must be an instance of '
+        f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
+    )
 
-    @tensorflow_computation.tf_computation()
-    def initial_model_weights_fn():
-      trainable_weights, non_trainable_weights = model_fn.initial_weights
-      return model_weights_lib.ModelWeights(
-          tuple(tf.convert_to_tensor(w) for w in trainable_weights),
-          tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
-      )
-
-  else:
-
-    @tensorflow_computation.tf_computation()
-    def initial_model_weights_fn():
-      model = model_fn()  # pytype: disable=not-callable
-      if not isinstance(model, variable.VariableModel):
-        raise TypeError(
-            'When `model_fn` is a callable, it returns instances of'
-            ' tff.learning.models.VariableModel. Instead callable returned'
-            f' type: {type(model)}'
-        )
-      return model_weights_lib.ModelWeights.from_model(model)
+  @tensorflow_computation.tf_computation()
+  def initial_model_weights_fn():
+    trainable_weights, non_trainable_weights = model_fn.initial_weights
+    return model_weights_lib.ModelWeights(
+        tuple(tf.convert_to_tensor(w) for w in trainable_weights),
+        tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
+    )
 
   model_weights_type = initial_model_weights_fn.type_signature.result
 
@@ -529,14 +343,9 @@ def build_fed_sgd(
 
   if metrics_aggregator is None:
     metrics_aggregator = metric_aggregator.sum_then_finalize
-  if not callable(model_fn):
-    client_work = _build_functional_fed_sgd_client_work(
-        model_fn, metrics_aggregator, loop_implementation=loop_implementation
-    )
-  else:
-    client_work = _build_fed_sgd_client_work(
-        model_fn, metrics_aggregator, loop_implementation=loop_implementation
-    )
+  client_work = _build_functional_fed_sgd_client_work(
+      model_fn, metrics_aggregator, loop_implementation=loop_implementation
+  )
   finalizer = apply_optimizer_finalizer.build_apply_optimizer_finalizer(
       server_optimizer_fn, model_weights_type
   )

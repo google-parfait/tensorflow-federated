@@ -37,10 +37,8 @@ from tensorflow_federated.python.learning.metrics import aggregator
 from tensorflow_federated.python.learning.metrics import counters
 from tensorflow_federated.python.learning.metrics import sum_aggregation_factory
 from tensorflow_federated.python.learning.models import functional
-from tensorflow_federated.python.learning.models import keras_utils
 from tensorflow_federated.python.learning.models import model_examples
 from tensorflow_federated.python.learning.models import model_weights as model_weights_lib
-from tensorflow_federated.python.learning.models import variable
 from tensorflow_federated.python.learning.templates import composers
 from tensorflow_federated.python.learning.templates import distributors
 from tensorflow_federated.python.learning.templates import learning_process
@@ -54,66 +52,50 @@ StructType = federated_language.StructType
 TensorType = federated_language.TensorType
 
 
-class TestModel(variable.VariableModel):
-
-  def __init__(self):
-    self._variables = collections.namedtuple('Vars', 'max_temp num_over')(
-        max_temp=tf.Variable(
-            lambda: tf.zeros(dtype=tf.float32, shape=[]),
-            name='max_temp',
-            trainable=True,
-        ),
-        num_over=tf.Variable(0.0, name='num_over', trainable=False),
-    )
-
-  @property
-  def trainable_variables(self):
-    return [self._variables.max_temp]
-
-  @property
-  def non_trainable_variables(self):
-    return []
-
-  @property
-  def local_variables(self):
-    return [self._variables.num_over]
-
-  @property
-  def input_spec(self):
-    return collections.OrderedDict(temp=tf.TensorSpec([None], tf.float32))
+def _build_test_functional_model() -> functional.FunctionalModel:
+  initial_weights = ((np.zeros(shape=[], dtype=np.float32),), ())
+  input_spec = collections.OrderedDict(
+      x=tf.TensorSpec([None], tf.float32),
+      y=tf.TensorSpec([None], tf.float32),
+  )
 
   @tf.function
-  def predict_on_batch(self, batch, training=True):
-    del training  # Unused.
-    return tf.zeros_like(batch['temp'])
+  def predict_on_batch(model_weights, x, training=True):
+    del training
+    trainable_weights, _ = model_weights
+    return tf.cast(tf.greater(x, trainable_weights[0]), tf.float32)
 
   @tf.function
-  def forward_pass(self, batch, training=True):
-    assert not training
-    num_over = tf.reduce_sum(
-        tf.cast(tf.greater(batch['temp'], self._variables.max_temp), tf.float32)
-    )
-    self._variables.num_over.assign_add(num_over)
-    loss = tf.constant(0.0)
-    predictions = self.predict_on_batch(batch, training)
-    return variable.BatchOutput(
-        loss=loss,
-        predictions=predictions,
-        num_examples=tf.shape(predictions)[0],
+  def loss_fn(output, label, sample_weight=None):
+    del output, label, sample_weight
+    return tf.constant(0.0, dtype=tf.float32)
+
+  @tf.function
+  def initialize_metrics_state():
+    return collections.OrderedDict(num_over=tf.constant(0.0, dtype=tf.float32))
+
+  @tf.function
+  def update_metrics_state(state, labels, batch_output, sample_weight=None):
+    del labels, sample_weight
+    return collections.OrderedDict(
+        num_over=state['num_over'] + tf.reduce_sum(batch_output.predictions)
     )
 
   @tf.function
-  def report_local_unfinalized_metrics(self):
-    return collections.OrderedDict(num_over=self._variables.num_over)
+  def finalize_metrics(state):
+    return state
 
-  def metric_finalizers(self):
-    return collections.OrderedDict(num_over=tf.function(func=lambda x: x))
-
-  @tf.function
-  def reset_metrics(self):
-    """Resets metrics variables to initial value."""
-    for var in self.local_variables:
-      var.assign(tf.zeros_like(var))
+  return functional.FunctionalModel(
+      initial_weights=initial_weights,
+      predict_on_batch_fn=predict_on_batch,
+      loss_fn=loss_fn,
+      metrics_fns=(
+          initialize_metrics_state,
+          update_metrics_state,
+          finalize_metrics,
+      ),
+      input_spec=input_spec,
+  )
 
 
 # TODO: b/319261270 - Avoid the need for inferring types here, if possible.
@@ -205,27 +187,23 @@ def _create_custom_metrics_aggregation_process(
 class FedEvalProcessTest(tf.test.TestCase):
 
   def test_fed_eval_process_type_properties(self):
-    model_fn = TestModel
-    test_model = model_fn()
+    test_model = _build_test_functional_model()
     model_weights_type = model_weights_lib.weights_type_from_model(test_model)
 
-    unfinalized_metrics = test_model.report_local_unfinalized_metrics()
+    unfinalized_metrics = test_model.initialize_metrics_state()
     local_unfinalized_metrics_type = _get_metrics_type(unfinalized_metrics)
 
-    metric_finalizers = test_model.metric_finalizers()
-    finalized_metrics = collections.OrderedDict()
-    for metric, finalizer in metric_finalizers.items():
-      finalized_metrics[metric] = finalizer(unfinalized_metrics[metric])
+    finalized_metrics = test_model.finalize_metrics(unfinalized_metrics)
     finalized_metrics_type = _get_metrics_type(finalized_metrics)
 
     metics_aggregator = sum_aggregation_factory.SumThenFinalizeFactory(
-        metric_finalizers
+        test_model.finalize_metrics
     ).create(local_unfinalized_metrics_type)
     metics_aggregator_state_type = (
         metics_aggregator.initialize.type_signature.result.member
     )
 
-    eval_process = fed_eval.build_fed_eval(model_fn)
+    eval_process = fed_eval.build_fed_eval(test_model)
     self.assertIsInstance(eval_process, learning_process.LearningProcess)
 
     expected_state_type = federated_language.FederatedType(
@@ -268,10 +246,20 @@ class FedEvalProcessTest(tf.test.TestCase):
                         'client_data',
                         federated_language.FederatedType(
                             SequenceType(
-                                StructType([(
-                                    'temp',
-                                    TensorType(dtype=np.float32, shape=[None]),
-                                )])
+                                StructType([
+                                    (
+                                        'x',
+                                        TensorType(
+                                            dtype=np.float32, shape=[None]
+                                        ),
+                                    ),
+                                    (
+                                        'y',
+                                        TensorType(
+                                            dtype=np.float32, shape=[None]
+                                        ),
+                                    ),
+                                ])
                             ),
                             federated_language.CLIENTS,
                         ),
@@ -304,16 +292,17 @@ class FedEvalProcessTest(tf.test.TestCase):
 
   @tensorflow_test_utils.skip_test_for_multi_gpu
   def test_fed_eval_process_execution(self):
-    eval_process = fed_eval.build_fed_eval(TestModel)
+    eval_process = fed_eval.build_fed_eval(_build_test_functional_model())
 
     # Update the state with the model weights to be evaluated, and verify that
     # the `get_model_weights` method returns the same model weights.
     state = eval_process.initialize()
     model_weights = model_weights_lib.ModelWeights(
-        trainable=[5.0], non_trainable=[]
+        trainable=(5.0,), non_trainable=()
     )
     new_state = eval_process.set_model_weights(
-        state, model_weights_lib.ModelWeights(trainable=[5.0], non_trainable=[])
+        state,
+        model_weights_lib.ModelWeights(trainable=(5.0,), non_trainable=()),
     )
     tf.nest.map_structure(
         self.assertAllEqual,
@@ -322,7 +311,10 @@ class FedEvalProcessTest(tf.test.TestCase):
     )
 
     def _temp_dict(temps):
-      return {'temp': np.array(temps, dtype=np.float32)}
+      return {
+          'x': np.array(temps, dtype=np.float32),
+          'y': np.zeros_like(temps, dtype=np.float32),
+      }
 
     clients_data = [
         [_temp_dict([1.0, 10.0, 2.0, 7.0]), _temp_dict([6.0, 11.0, 0.0, 0.0])],
@@ -352,7 +344,8 @@ class FedEvalProcessTest(tf.test.TestCase):
     )
 
   def test_fed_eval_with_model_distributor(self):
-    model_weights_type = model_weights_lib.weights_type_from_model(TestModel)
+    test_model = _build_test_functional_model()
+    model_weights_type = model_weights_lib.weights_type_from_model(test_model)
 
     def test_distributor():
 
@@ -375,7 +368,7 @@ class FedEvalProcessTest(tf.test.TestCase):
 
       return distributors.DistributionProcess(init_fn, next_fn)
 
-    eval_process = fed_eval.build_fed_eval(TestModel, test_distributor())
+    eval_process = fed_eval.build_fed_eval(test_model, test_distributor())
     self.assertTrue(
         eval_process.initialize.type_signature.result.member.distributor.is_equivalent_to(
             test_distributor().initialize.type_signature.result.member
@@ -394,14 +387,13 @@ class FedEvalProcessTest(tf.test.TestCase):
 
   @tensorflow_test_utils.skip_test_for_multi_gpu
   def test_fed_eval_with_metrics_aggregation_process(self):
-    model_fn = TestModel
-    test_model = model_fn()
-    unfinalized_metrics = test_model.report_local_unfinalized_metrics()
+    test_model = _build_test_functional_model()
+    unfinalized_metrics = test_model.initialize_metrics_state()
     local_unfinalized_metrics_type = _get_metrics_type(unfinalized_metrics)
-    metric_finalizers = test_model.metric_finalizers()
+    metric_finalizers = test_model.finalize_metrics
 
     eval_process = fed_eval.build_fed_eval(
-        model_fn,
+        test_model,
         metrics_aggregation_process=_create_custom_metrics_aggregation_process(
             metric_finalizers, local_unfinalized_metrics_type
         ),
@@ -412,7 +404,10 @@ class FedEvalProcessTest(tf.test.TestCase):
     )
 
     def _temp_dict(temps):
-      return {'temp': np.array(temps, dtype=np.float32)}
+      return {
+          'x': np.array(temps, dtype=np.float32),
+          'y': np.zeros_like(temps, dtype=np.float32),
+      }
 
     clients_data = [
         [_temp_dict([1.0, 10.0, 2.0, 7.0]), _temp_dict([6.0, 11.0, 0.0, 0.0])],
@@ -435,27 +430,23 @@ class FedEvalProcessTest(tf.test.TestCase):
     )
 
   def test_invalid_metrics_aggregation_process_raises(self):
-    test_model = TestModel()
+    test_model = _build_test_functional_model()
+    unfinalized_metrics = test_model.initialize_metrics_state()
+    local_unfinalized_metrics_type = _get_metrics_type(unfinalized_metrics)
     metrics_aggregator = aggregator.sum_then_finalize(
-        test_model.metric_finalizers()
+        test_model.finalize_metrics, local_unfinalized_metrics_type
     )
     with self.assertRaisesRegex(TypeError, 'AggregationProcess'):
       fed_eval.build_fed_eval(
-          TestModel, metrics_aggregation_process=metrics_aggregator
+          test_model, metrics_aggregation_process=metrics_aggregator
       )
 
   def test_invalid_model_distributor_raises(self):
     model_distributor = tensorflow_computation.tf_computation(lambda x: x)
     with self.assertRaisesRegex(TypeError, 'DistributionProcess'):
-      fed_eval.build_fed_eval(TestModel, model_distributor=model_distributor)
-
-  def test_construction_calls_model_fn(self):
-    # Assert that the process building does not call `model_fn` too many times.
-    # `model_fn` can potentially be expensive (loading weights, processing, etc
-    # ).
-    mock_model_fn = mock.Mock(side_effect=TestModel)
-    fed_eval.build_fed_eval(mock_model_fn)
-    self.assertEqual(mock_model_fn.call_count, 3)
+      fed_eval.build_fed_eval(
+          _build_test_functional_model(), model_distributor=model_distributor
+      )
 
 
 class FunctionalFedEvalProcessTest(tf.test.TestCase, parameterized.TestCase):
@@ -475,8 +466,8 @@ class FunctionalFedEvalProcessTest(tf.test.TestCase, parameterized.TestCase):
     )
     return [dataset1.repeat(3).batch(3), dataset2.repeat(3).batch(3)]
 
-  def test_raises_on_non_callable_or_functional_model(self):
-    with self.assertRaisesRegex(TypeError, 'is not a callable'):
+  def test_raises_on_non_functional_model(self):
+    with self.assertRaisesRegex(TypeError, 'FunctionalModel'):
       fed_eval.build_fed_eval(model_fn=0)
 
   @parameterized.named_parameters(
@@ -509,9 +500,7 @@ class FunctionalFedEvalProcessTest(tf.test.TestCase, parameterized.TestCase):
       ('dataset_iterator', loop_builder.LoopImplementation.DATASET_ITERATOR),
   )
   @tensorflow_test_utils.skip_test_for_gpu
-  def test_functional_evaluation_matches_non_functional(
-      self, loop_implementation
-  ):
+  def test_functional_evaluation(self, loop_implementation):
     datasets = self.create_test_datasets()
     batch_type = tensorflow_types.to_type(datasets[0].element_spec)
     loss_fn = keras.losses.MeanSquaredError
@@ -520,20 +509,6 @@ class FunctionalFedEvalProcessTest(tf.test.TestCase, parameterized.TestCase):
         feature_dims=2,
     )
 
-    # Defining artifacts using `tff.learning.models.VariableModel`
-    def tff_model_fn():
-      keras_model = keras_model_fn()
-      return keras_utils.from_keras_model(
-          keras_model, loss=loss_fn(), input_spec=batch_type
-      )
-
-    eval_process = fed_eval.build_fed_eval(
-        tff_model_fn, loop_implementation=loop_implementation
-    )
-    eval_state = eval_process.initialize()
-    eval_output = eval_process.next(eval_state, datasets)
-
-    # Defining artifacts using `tff.learning.models.FunctionalModel`
     def build_metrics_fn():
       return collections.OrderedDict(
           loss=keras.metrics.MeanSquaredError(),
@@ -554,10 +529,19 @@ class FunctionalFedEvalProcessTest(tf.test.TestCase, parameterized.TestCase):
     functional_eval_output = functional_eval_process.next(
         functional_eval_state, datasets
     )
-    self.assertDictEqual(eval_output.metrics, functional_eval_output.metrics)
+    expected_eval_metrics = collections.OrderedDict(
+        loss=4.0, num_examples=24, num_batches=8
+    )
+    self.assertDictEqual(
+        functional_eval_output.metrics['client_work']['eval'],
+        collections.OrderedDict(
+            current_round_metrics=expected_eval_metrics,
+            total_rounds_metrics=expected_eval_metrics,
+        ),
+    )
 
   @tensorflow_test_utils.skip_test_for_gpu
-  def test_functional_evaluation_with_metrics_aggregation_process_matches_non_functional(
+  def test_functional_evaluation_with_metrics_aggregation_process(
       self,
   ):
     datasets = self.create_test_datasets()
@@ -567,27 +551,6 @@ class FunctionalFedEvalProcessTest(tf.test.TestCase, parameterized.TestCase):
         model_examples.build_linear_regression_keras_functional_model,
         feature_dims=2,
     )
-
-    def tff_model_fn():
-      keras_model = keras_model_fn()
-      return keras_utils.from_keras_model(
-          keras_model, loss=loss_fn(), input_spec=batch_type
-      )
-
-    with tf.Graph().as_default():
-      test_model = tff_model_fn()
-      unfinalized_metrics = test_model.report_local_unfinalized_metrics()
-      local_unfinalized_metrics_type = _get_metrics_type(unfinalized_metrics)
-      metric_finalizers = test_model.metric_finalizers()
-
-    eval_process = fed_eval.build_fed_eval(
-        tff_model_fn,
-        metrics_aggregation_process=_create_custom_metrics_aggregation_process(
-            metric_finalizers, local_unfinalized_metrics_type
-        ),
-    )
-    eval_state = eval_process.initialize()
-    eval_output = eval_process.next(eval_state, datasets)
 
     def build_metrics_fn():
       return collections.OrderedDict(
@@ -616,7 +579,16 @@ class FunctionalFedEvalProcessTest(tf.test.TestCase, parameterized.TestCase):
     functional_eval_output = functional_eval_process.next(
         functional_eval_state, datasets
     )
-    self.assertDictEqual(eval_output.metrics, functional_eval_output.metrics)
+    expected_eval_metrics = collections.OrderedDict(
+        loss=7.5, num_examples=12, num_batches=4
+    )
+    self.assertDictEqual(
+        functional_eval_output.metrics['client_work']['eval'],
+        collections.OrderedDict(
+            current_round_metrics=expected_eval_metrics,
+            total_rounds_metrics=expected_eval_metrics,
+        ),
+    )
 
   def test_invalid_metrics_aggregation_process_raises(self):
     datasets = self.create_test_datasets()
@@ -699,21 +671,9 @@ class FunctionalFedEvalProcessTest(tf.test.TestCase, parameterized.TestCase):
     self.assertAllClose(ts_output.metrics, ds_output.metrics)
 
   def test_tensor_scan_raises_for_callable_model_fn(self):
-    datasets = self.create_test_datasets()
-    batch_type = tensorflow_types.to_type(datasets[0].element_spec)
-
-    def tff_model_fn():
-      return keras_utils.from_keras_model(
-          model_examples.build_linear_regression_keras_functional_model(
-              feature_dims=2
-          ),
-          loss=keras.losses.MeanSquaredError(),
-          input_spec=batch_type,
-      )
-
     with self.assertRaisesRegex(TypeError, 'FunctionalModel'):
       fed_eval.build_fed_eval(
-          tff_model_fn,
+          lambda: 0,  # pyrefly: ignore[bad-argument-type]
           loop_implementation=loop_builder.LoopImplementation.TENSOR_SCAN,
       )
 

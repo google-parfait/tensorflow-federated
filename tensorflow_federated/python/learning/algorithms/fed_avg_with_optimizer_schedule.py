@@ -15,8 +15,7 @@
 
 import collections
 from collections.abc import Callable
-import functools
-from typing import Optional, Union
+from typing import Optional
 
 import federated_language
 import numpy as np
@@ -35,7 +34,6 @@ from tensorflow_federated.python.learning.metrics import aggregator as metric_ag
 from tensorflow_federated.python.learning.metrics import types
 from tensorflow_federated.python.learning.models import functional
 from tensorflow_federated.python.learning.models import model_weights
-from tensorflow_federated.python.learning.models import variable
 from tensorflow_federated.python.learning.optimizers import optimizer as optimizer_base
 from tensorflow_federated.python.learning.templates import apply_optimizer_finalizer
 from tensorflow_federated.python.learning.templates import client_works
@@ -46,9 +44,7 @@ from tensorflow_federated.python.learning.templates import model_delta_client_wo
 
 
 def build_scheduled_client_work(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     learning_rate_fn: Callable[[int], float],
     optimizer_fn: Callable[[float], optimizer_base.Optimizer],
     metrics_aggregator: types.MetricsAggregatorType,
@@ -62,12 +58,7 @@ def build_scheduled_client_work(
   the proper optimizer.
 
   Args:
-    model_fn: Either a no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of
-      `tff.learning.FunctionalModel`. The no-arg function must *not* capture
-      TensorFlow tensors or variables and use them. The model must be
-      constructed entirely from scratch on each invocation, returning the same
-      pre-constructed model instance each call will result in an error.
+    model_fn: An instance of `tff.learning.models.FunctionalModel`.
     learning_rate_fn: A callable accepting an integer round number and returning
       a float to be used as a learning rate for the optimizer. That is, the
       client work will call `optimizer_fn(learning_rate_fn(round_num))` where
@@ -75,75 +66,56 @@ def build_scheduled_client_work(
     optimizer_fn: A callable accepting a float learning rate, and returning a
       `tff.learning.optimizers.Optimizer`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics.
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
 
   Returns:
     A `ClientWorkProcess`.
   """
+  py_typecheck.check_type(model_fn, functional.FunctionalModel)
   with tf.Graph().as_default():
     # Wrap model construction in a graph to avoid polluting the global context
     # with variables created for this model.
-    if isinstance(model_fn, functional.FunctionalModel):
-      whimsy_model = model_fn
-      weights_type = tf.nest.map_structure(
-          lambda arr: federated_language.TensorType(
-              dtype=arr.dtype, shape=arr.shape
-          ),
-          model_weights.ModelWeights(*whimsy_model.initial_weights),
-      )
-      metrics_aggregation_fn = metrics_aggregator(
-          model_delta_client_work.augment_metric_finalizers(
-              whimsy_model.finalize_metrics
-          )
-      )
-    else:
-      whimsy_model = model_fn()
-      weights_type = model_weights.weights_type_from_model(whimsy_model)
-      metrics_aggregation_fn = metrics_aggregator(
-          model_delta_client_work.augment_metric_finalizers(
-              whimsy_model.metric_finalizers()
-          ),
-      )
+    whimsy_model = model_fn
+    weights_type = tf.nest.map_structure(
+        lambda arr: federated_language.TensorType(
+            dtype=arr.dtype, shape=arr.shape
+        ),
+        model_weights.ModelWeights(*whimsy_model.initial_weights),
+    )
+    metrics_aggregation_fn = metrics_aggregator(
+        model_delta_client_work.augment_metric_finalizers(
+            whimsy_model.finalize_metrics
+        )
+    )
 
     whimsy_optimizer = optimizer_fn(1.0)
-    if isinstance(model_fn, functional.FunctionalModel) and not isinstance(
-        whimsy_optimizer, optimizer_base.Optimizer
-    ):
+    if not isinstance(whimsy_optimizer, optimizer_base.Optimizer):
       raise ValueError(
-          'If model_fn is a `FunctionalModel`, `optimizer_fn` must be a '
-          f'tff.learning.optimizers.Optimizer, got {type(optimizer_fn)=}'
+          '`optimizer_fn` must return a '
+          f'tff.learning.optimizers.Optimizer, got {type(whimsy_optimizer)=}'
       )
   element_type = tensorflow_types.to_type(whimsy_model.input_spec)
   data_type = federated_language.SequenceType(element_type)
 
-  if isinstance(model_fn, functional.FunctionalModel):
-    build_client_update_fn = (
-        model_delta_client_work.build_functional_model_delta_update
-    )
-  elif isinstance(whimsy_optimizer, optimizer_base.Optimizer):
-    build_client_update_fn = functools.partial(
-        model_delta_client_work.build_model_delta_update_with_tff_optimizer,
-        loop_implementation=loop_implementation,
-    )
-  else:
-    build_client_update_fn = functools.partial(
-        model_delta_client_work.build_model_delta_update_with_keras_optimizer,  # pyrefly: ignore[missing-attribute]
-        loop_implementation=loop_implementation,
-    )
+  build_client_update_fn = (
+      model_delta_client_work.build_functional_model_delta_update
+  )
 
   @tensorflow_computation.tf_computation(weights_type, data_type, np.int32)
   def client_update_computation(initial_model_weights, dataset, round_num):
+    initial_model_weights = (
+        initial_model_weights.trainable,
+        initial_model_weights.non_trainable,
+    )
     learning_rate = learning_rate_fn(round_num)
     optimizer = optimizer_fn(learning_rate)
     client_update = build_client_update_fn(
-        model_fn,  # pyrefly: ignore[bad-argument-type]
+        model_fn,
         weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
         loop_implementation=loop_implementation,
     )
@@ -194,9 +166,7 @@ def build_scheduled_client_work(
 
 
 def build_weighted_fed_avg_with_optimizer_schedule(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     client_learning_rate_fn: Callable[[int], float],
     client_optimizer_fn: Callable[[float], optimizer_base.Optimizer],
     server_optimizer_fn: Optional[optimizer_base.Optimizer] = None,
@@ -262,12 +232,7 @@ def build_weighted_fed_avg_with_optimizer_schedule(
   or server optimizers.
 
   Args:
-    model_fn: Either a no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of
-      `tff.learning.FunctionalModel`. The no-arg function must *not* capture
-      TensorFlow tensors or variables and use them. The model must be
-      constructed entirely from scratch on each invocation, returning the same
-      pre-constructed model instance each call will result in an error.
+    model_fn: An instance of `tff.learning.models.FunctionalModel`.
     client_learning_rate_fn: A callable accepting an integer round number and
       returning a float to be used as a learning rate for the optimizer. The
       client work will call `optimizer_fn(learning_rate_fn(round_num))` where
@@ -286,12 +251,10 @@ def build_weighted_fed_avg_with_optimizer_schedule(
       used to aggregate client updates on the server. If `None`, this is set to
       `tff.aggregators.MeanFactory`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics. If `None`, this is set to
       `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
@@ -299,15 +262,13 @@ def build_weighted_fed_avg_with_optimizer_schedule(
   Returns:
     A `LearningProcess`.
   """
+  py_typecheck.check_type(model_fn, functional.FunctionalModel)
   if server_optimizer_fn is None:
     server_optimizer_fn = fed_avg.DEFAULT_SERVER_OPTIMIZER_FN()
 
   @tensorflow_computation.tf_computation
   def initial_model_weights_fn():
-    if isinstance(model_fn, functional.FunctionalModel):
-      return model_weights.ModelWeights(*model_fn.initial_weights)
-    else:
-      return model_weights.ModelWeights.from_model(model_fn())
+    return model_weights.ModelWeights(*model_fn.initial_weights)
 
   model_weights_type = initial_model_weights_fn.type_signature.result
 

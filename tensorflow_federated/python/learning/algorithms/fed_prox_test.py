@@ -24,7 +24,6 @@ from tensorflow_federated.python.learning import loop_builder
 from tensorflow_federated.python.learning import model_update_aggregator
 from tensorflow_federated.python.learning.algorithms import fed_prox
 from tensorflow_federated.python.learning.metrics import aggregator
-from tensorflow_federated.python.learning.models import model_examples
 from tensorflow_federated.python.learning.models import model_weights
 from tensorflow_federated.python.learning.models import test_models
 from tensorflow_federated.python.learning.optimizers import sgdm
@@ -33,28 +32,6 @@ from tensorflow_federated.python.learning.templates import distributors
 
 class FedProxConstructionTest(parameterized.TestCase):
   """Tests construction of the FedProx training process."""
-
-  @parameterized.product(
-      optimizer_fn=[
-          sgdm.build_sgdm(learning_rate=0.1),
-      ],
-      aggregation_factory=[
-          model_update_aggregator.robust_aggregator,
-          model_update_aggregator.secure_aggregator,
-      ],
-  )
-  def test_construction_calls_model_fn(self, optimizer_fn, aggregation_factory):
-    # Assert that the process building does not call `model_fn` too many times.
-    # `model_fn` can potentially be expensive (loading weights, processing, etc
-    # ).
-    mock_model_fn = mock.Mock(side_effect=model_examples.LinearRegression)
-    fed_prox.build_weighted_fed_prox(
-        model_fn=mock_model_fn,
-        proximal_strength=1.0,
-        client_optimizer_fn=optimizer_fn,
-        model_aggregator=aggregation_factory(),
-    )
-    self.assertEqual(mock_model_fn.call_count, 3)
 
   @parameterized.named_parameters(
       ('dataset_iterator', loop_builder.LoopImplementation.DATASET_ITERATOR),
@@ -67,7 +44,7 @@ class FedProxConstructionTest(parameterized.TestCase):
   )
   def test_client_tf_dataset_reduce_fn(self, loop_implementation, mock_method):
     fed_prox.build_weighted_fed_prox(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(),
         proximal_strength=1.0,
         client_optimizer_fn=sgdm.build_sgdm(1.0),
         loop_implementation=loop_implementation,
@@ -91,7 +68,7 @@ class FedProxConstructionTest(parameterized.TestCase):
       self, mock_fed_avg
   ):
     fed_prox.build_unweighted_fed_prox(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(),
         proximal_strength=1.0,
         client_optimizer_fn=sgdm.build_sgdm(1.0),
     )
@@ -101,16 +78,16 @@ class FedProxConstructionTest(parameterized.TestCase):
   @mock.patch.object(factory_utils, 'as_weighted_aggregator')
   def test_aggregation_wrapper_called_by_unweighted(self, _, mock_as_weighted):
     fed_prox.build_unweighted_fed_prox(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(),
         proximal_strength=1.0,
         client_optimizer_fn=sgdm.build_sgdm(1.0),
     )
     self.assertEqual(mock_as_weighted.call_count, 1)
 
-  def test_raises_on_non_callable_model_fn(self):
+  def test_raises_on_non_functional_model_fn(self):
     with self.assertRaises(TypeError):
       fed_prox.build_weighted_fed_prox(
-          model_fn=model_examples.LinearRegression(),
+          model_fn=test_models.build_functional_linear_regression,  # pyrefly: ignore[bad-argument-type]
           proximal_strength=1.0,
           client_optimizer_fn=sgdm.build_sgdm(),
       )
@@ -118,32 +95,31 @@ class FedProxConstructionTest(parameterized.TestCase):
   def test_raises_on_negative_proximal_strength(self):
     with self.assertRaises(ValueError):
       fed_prox.build_weighted_fed_prox(
-          model_fn=model_examples.LinearRegression,
+          model_fn=test_models.build_functional_linear_regression(),
           proximal_strength=-1.0,
           client_optimizer_fn=sgdm.build_sgdm(),
       )
 
   def test_raises_on_invalid_distributor(self):
-    model_weights_type = model_weights.weights_type_from_model(
-        model_examples.LinearRegression
-    )
+    model = test_models.build_functional_linear_regression()
+    model_weights_type = model_weights.weights_type_from_model(model)
     distributor = distributors.build_broadcast_process(model_weights_type)
     invalid_distributor = iterative_process.IterativeProcess(
         distributor.initialize, distributor.next
     )
     with self.assertRaises(TypeError):
       fed_prox.build_weighted_fed_prox(
-          model_fn=model_examples.LinearRegression,
+          model_fn=model,
           proximal_strength=1.0,
           client_optimizer_fn=sgdm.build_sgdm(1.0),
-          model_distributor=invalid_distributor,
+          model_distributor=invalid_distributor,  # pyrefly: ignore[bad-argument-type]
       )
 
   def test_weighted_fed_avg_raises_on_unweighted_aggregator(self):
     model_aggregator = model_update_aggregator.robust_aggregator(weighted=False)
     with self.assertRaisesRegex(TypeError, 'WeightedAggregationFactory'):
       fed_prox.build_weighted_fed_prox(
-          model_fn=model_examples.LinearRegression,
+          model_fn=test_models.build_functional_linear_regression(),
           proximal_strength=1.0,
           client_optimizer_fn=sgdm.build_sgdm(1.0),
           model_aggregator=model_aggregator,
@@ -153,16 +129,16 @@ class FedProxConstructionTest(parameterized.TestCase):
     model_aggregator = model_update_aggregator.robust_aggregator(weighted=True)
     with self.assertRaisesRegex(TypeError, 'UnweightedAggregationFactory'):
       fed_prox.build_unweighted_fed_prox(
-          model_fn=model_examples.LinearRegression,
+          model_fn=test_models.build_functional_linear_regression(),
           proximal_strength=1.0,
           client_optimizer_fn=sgdm.build_sgdm(1.0),
           model_aggregator=model_aggregator,
       )
 
   def test_weighted_fed_prox_with_only_secure_aggregation(self):
-    model_fn = model_examples.LinearRegression
+    model = test_models.build_functional_linear_regression()
     learning_process = fed_prox.build_weighted_fed_prox(
-        model_fn,
+        model,
         proximal_strength=1.0,
         client_optimizer_fn=sgdm.build_sgdm(),
         model_aggregator=model_update_aggregator.secure_aggregator(
@@ -177,9 +153,9 @@ class FedProxConstructionTest(parameterized.TestCase):
     )
 
   def test_unweighted_fed_prox_with_only_secure_aggregation(self):
-    model_fn = model_examples.LinearRegression
+    model = test_models.build_functional_linear_regression()
     learning_process = fed_prox.build_unweighted_fed_prox(
-        model_fn,
+        model,
         proximal_strength=1.0,
         client_optimizer_fn=sgdm.build_sgdm(),
         model_aggregator=model_update_aggregator.secure_aggregator(

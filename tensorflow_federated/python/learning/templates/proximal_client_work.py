@@ -44,114 +44,6 @@ from tensorflow_federated.python.learning.templates import client_works
 from tensorflow_federated.python.learning.templates import model_delta_client_work
 
 
-def build_model_delta_update_with_tff_optimizer(
-    model_fn: Callable[[], variable.VariableModel],
-    *,
-    weighting: client_weight_lib.ClientWeighting,
-    delta_l2_regularizer: float,
-    loop_implementation: loop_builder.LoopImplementation,
-):
-  # TODO: b/213433744 - Make this method private.
-  """Creates client update logic in FedProx using a TFF optimizer.
-
-  Args:
-    model_fn: A no-arg callable returning a `tff.learning.models.VariableModel`.
-    weighting: A `tff.learning.ClientWeighting` value.
-    delta_l2_regularizer: A nonnegative float, L2 regularization strength of the
-      model delta.
-    loop_implementation: Changes the implementation of the training loop
-      generated. See `tff.learning.LoopImplementation` for more details.
-
-  Returns:
-    A `tf.function`.
-  """
-  model = model_fn()
-  dataset_reduce_fn = loop_builder.build_training_loop(
-      loop_implementation=loop_implementation
-  )
-
-  @tf.function
-  def client_update(optimizer, initial_weights, data):
-    model_weights = model_weights_lib.ModelWeights.from_model(model)
-    tf.nest.map_structure(
-        lambda a, b: a.assign(b), model_weights, initial_weights
-    )
-
-    def reduce_fn(state, batch):
-      """Trains a `tff.learning.models.VariableModel` on a batch of data."""
-      num_examples_sum, optimizer_state = state
-      with tf.GradientTape() as tape:
-        output = model.forward_pass(batch, training=True)
-
-      gradients = tape.gradient(output.loss, model_weights.trainable)
-      if delta_l2_regularizer > 0.0:
-        proximal_term = tf.nest.map_structure(
-            lambda x, y: delta_l2_regularizer * (y - x),
-            model_weights.trainable,
-            initial_weights.trainable,
-        )
-        gradients = tf.nest.map_structure(tf.add, gradients, proximal_term)
-      optimizer_state, updated_weights = optimizer.next(
-          optimizer_state,
-          tuple(tf.nest.flatten(model_weights.trainable)),
-          tuple(tf.nest.flatten(gradients)),
-      )
-      updated_weights = tf.nest.pack_sequence_as(
-          model_weights.trainable, updated_weights
-      )
-      tf.nest.map_structure(
-          lambda a, b: a.assign(b), model_weights.trainable, updated_weights
-      )
-
-      if output.num_examples is None:
-        num_examples_sum += tf.shape(output.predictions, out_type=tf.int64)[0]
-      else:
-        num_examples_sum += tf.cast(output.num_examples, tf.int64)
-
-      return num_examples_sum, optimizer_state
-
-    def initial_state_for_reduce_fn():
-      # TODO: b/161529310 - We flatten and convert the trainable specs to tuple,
-      # as "for batch in data:" pattern would try to stack the tensors in list.
-      trainable_tensor_specs = tf.nest.map_structure(
-          lambda v: tf.TensorSpec(v.shape, v.dtype),
-          tuple(tf.nest.flatten(model_weights.trainable)),
-      )
-      return (
-          tf.zeros(shape=[], dtype=tf.int64),
-          optimizer.initialize(trainable_tensor_specs),
-      )
-
-    num_examples, _ = dataset_reduce_fn(
-        reduce_fn, data, initial_state_for_reduce_fn
-    )
-    client_update = tf.nest.map_structure(
-        tf.subtract, initial_weights.trainable, model_weights.trainable
-    )
-    model_output = model.report_local_unfinalized_metrics()
-
-    # TODO: b/122071074 - Consider moving this functionality into
-    # federated_language.federated_mean?
-    client_update, has_non_finite_delta = (
-        tensor_utils.zero_all_if_any_non_finite(client_update)
-    )
-    client_weight = _choose_client_weight(
-        weighting, has_non_finite_delta, num_examples
-    )
-    model_output[model_delta_client_work.NUM_NON_FINITE_CLIENTS_KEY] = tf.cast(
-        has_non_finite_delta, tf.int32
-    )
-
-    return (
-        client_works.ClientResult(
-            update=client_update, update_weight=client_weight
-        ),
-        model_output,
-    )
-
-  return client_update
-
-
 def _build_functional_model_delta_update(
     *,
     model: functional.FunctionalModel,
@@ -291,111 +183,6 @@ def _choose_client_weight(weighting, has_non_finite_delta, num_examples):
       raise ValueError(f'Unexpected weighting argument: {weighting}')
 
 
-def build_model_delta_client_work(
-    model_fn: Callable[[], variable.VariableModel],
-    optimizer: optimizer_base.Optimizer,
-    client_weighting: client_weight_lib.ClientWeighting,
-    delta_l2_regularizer: float,
-    metrics_aggregator: Optional[types.MetricsAggregatorType] = None,
-    *,
-    loop_implementation: loop_builder.LoopImplementation,
-) -> client_works.ClientWorkProcess:
-  """Creates a `ClientWorkProcess` for the FedProx algorithm.
-
-  In contrast to FedAvg, this client work employs L2 regularization towards the
-  server model, the strength of which is governed by the `delta_l2_regularizer`.
-
-  Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`. This method must *not* capture
-      TensorFlow tensors or variables and use them. The model must be
-      constructed entirely from scratch on each invocation, returning the same
-      pre-constructed model each call will result in an error.
-    optimizer: A `tff.learning.optimizers.Optimizer`.
-    client_weighting:  A `tff.learning.ClientWeighting` value.
-    delta_l2_regularizer: A nonnegative float representing the parameter of the
-      L2-regularization term applied to the delta from initial model weights
-      during training. Values larger than 0.0 prevent clients from moving too
-      far from the server model during local training.
-    metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
-      `tff.learning.metrics.sum_then_finalize`.
-    loop_implementation: Changes the implementation of the training loop
-      generated. See `tff.learning.LoopImplementation` for more details.
-
-  Returns:
-    A `ClientWorkProcess`.
-  """
-  py_typecheck.check_type(client_weighting, client_weight_lib.ClientWeighting)
-  py_typecheck.check_type(delta_l2_regularizer, float)
-  if delta_l2_regularizer < 0.0:
-    raise ValueError(
-        'Provided delta_l2_regularizer must be nonnegative,'
-        f'but found: {delta_l2_regularizer}'
-    )
-  elif delta_l2_regularizer == 0.0:
-    logging.warning(
-        'delta_l2_regularizer is set to 0.0, which means no '
-        'regularization will occur.'
-    )
-
-  if metrics_aggregator is None:
-    metrics_aggregator = aggregator.sum_then_finalize
-
-  with tf.Graph().as_default():
-    # Wrap model construction in a graph to avoid polluting the global context
-    # with variables created for this model.
-    model = model_fn()
-    metrics_aggregation_fn = metrics_aggregator(
-        model_delta_client_work.augment_metric_finalizers(
-            model.metric_finalizers()
-        ),
-    )
-  element_type = tensorflow_types.to_type(model.input_spec)
-  data_type = federated_language.SequenceType(element_type)
-  weights_type = model_weights_lib.weights_type_from_model(model)
-
-  @tensorflow_computation.tf_computation(weights_type, data_type)
-  def client_update_computation(initial_model_weights, dataset):
-    client_update = build_model_delta_update_with_tff_optimizer(
-        model_fn=model_fn,
-        weighting=client_weighting,
-        delta_l2_regularizer=delta_l2_regularizer,
-        loop_implementation=loop_implementation,
-    )
-    return client_update(optimizer, initial_model_weights, dataset)
-
-  @federated_language.federated_computation
-  def init_fn():
-    return federated_language.federated_value((), federated_language.SERVER)
-
-  @federated_language.federated_computation(
-      init_fn.type_signature.result,
-      federated_language.FederatedType(
-          weights_type, federated_language.CLIENTS
-      ),
-      federated_language.FederatedType(data_type, federated_language.CLIENTS),
-  )
-  def next_fn(state, weights, client_data):
-    client_result, model_outputs = federated_language.federated_map(
-        client_update_computation, (weights, client_data)
-    )
-    train_metrics = metrics_aggregation_fn(model_outputs)
-    measurements = federated_language.federated_zip(
-        collections.OrderedDict(train=train_metrics)
-    )
-    return measured_process.MeasuredProcessOutput(
-        state, client_result, measurements
-    )
-
-  return client_works.ClientWorkProcess(init_fn, next_fn)
-
-
 def build_functional_model_delta_client_work(
     *,
     model: functional.FunctionalModel,
@@ -416,12 +203,10 @@ def build_functional_model_delta_client_work(
       during training. Values larger than 0.0 prevent clients from moving too
       far from the server model during local training.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics. If `None`, this is set to
       `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.

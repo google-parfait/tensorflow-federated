@@ -14,8 +14,7 @@
 """Methods for composing learning components into a LearningProcess."""
 
 import collections
-from collections.abc import Callable
-from typing import Any, NamedTuple, Union
+from typing import Any, NamedTuple
 
 import federated_language
 import tensorflow as tf
@@ -27,7 +26,6 @@ from tensorflow_federated.python.core.templates import aggregation_process
 from tensorflow_federated.python.learning import client_weight_lib
 from tensorflow_federated.python.learning.models import functional
 from tensorflow_federated.python.learning.models import model_weights as model_weights_lib
-from tensorflow_federated.python.learning.models import variable
 from tensorflow_federated.python.learning.optimizers import sgdm
 from tensorflow_federated.python.learning.templates import apply_optimizer_finalizer
 from tensorflow_federated.python.learning.templates import client_works
@@ -359,9 +357,7 @@ def _validate_args(initial_model_weights_fn, model_weights_distributor,
 
 
 def build_basic_fedavg_process(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     client_learning_rate: float,
     server_learning_rate: float = 1.0,
 ):
@@ -409,9 +405,7 @@ def build_basic_fedavg_process(
   ```
 
   Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of
-      `tff.learning.models.FunctionalModel`.
+    model_fn: An instance of `tff.learning.models.FunctionalModel`.
     client_learning_rate: A float. Learning rate for the SGD at clients.
     server_learning_rate: A float representing the learning rate for the SGD
       step occuring at the server. Defaults to 1.0.
@@ -420,35 +414,23 @@ def build_basic_fedavg_process(
     A `LearningProcess`.
   """
   py_typecheck.check_type(client_learning_rate, float)
-  if not callable(model_fn):
-    py_typecheck.check_type(model_fn, functional.FunctionalModel)
+  py_typecheck.check_type(model_fn, functional.FunctionalModel)
 
-    @tensorflow_computation.tf_computation()
-    def initial_model_weights_fn():
-      trainable_weights, non_trainable_weights = model_fn.initial_weights
-      return model_weights_lib.ModelWeights(
-          tuple(tf.convert_to_tensor(w) for w in trainable_weights),
-          tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
+  @tensorflow_computation.tf_computation()
+  def initial_model_weights_fn():
+    trainable_weights, non_trainable_weights = model_fn.initial_weights
+    return model_weights_lib.ModelWeights(
+        tuple(tf.convert_to_tensor(w) for w in trainable_weights),
+        tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
+    )
+
+  client_work = (
+      model_delta_client_work.build_functional_model_delta_client_work(
+          model=model_fn,
+          optimizer=sgdm.build_sgdm(client_learning_rate),
+          client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
       )
-
-    client_work = (
-        model_delta_client_work.build_functional_model_delta_client_work(
-            model=model_fn,
-            optimizer=sgdm.build_sgdm(client_learning_rate),
-            client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-        )
-    )
-  else:
-
-    @tensorflow_computation.tf_computation()
-    def initial_model_weights_fn():
-      return model_weights_lib.ModelWeights.from_model(model_fn())
-
-    client_work = model_delta_client_work.build_model_delta_client_work(
-        model_fn,
-        sgdm.build_sgdm(client_learning_rate),
-        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-    )
+  )
 
   model_weights_type = initial_model_weights_fn.type_signature.result
 

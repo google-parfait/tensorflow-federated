@@ -27,12 +27,29 @@ from tensorflow_federated.python.core.templates import measured_process
 from tensorflow_federated.python.learning import client_weight_lib
 from tensorflow_federated.python.learning import loop_builder
 from tensorflow_federated.python.learning.models import functional
-from tensorflow_federated.python.learning.models import model_examples
 from tensorflow_federated.python.learning.models import model_weights
 from tensorflow_federated.python.learning.models import test_models
 from tensorflow_federated.python.learning.optimizers import sgdm
 from tensorflow_federated.python.learning.templates import client_works
 from tensorflow_federated.python.learning.templates import proximal_client_work
+
+
+def create_test_dataset() -> tf.data.Dataset:
+  # Create a dataset with 4 examples:
+  dataset = tf.data.Dataset.from_tensor_slices(
+      collections.OrderedDict(
+          x=[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]],
+          y=[[0.0], [0.0], [1.0], [1.0]],
+      )
+  )
+  # Repeat the dataset 3 times with batches of 3 examples, producing 3
+  # minibatches. Note that `batch` is required for this dataset to be useable,
+  # as it adds the batch dimension which is expected by the model.
+  return dataset.repeat(3).batch(3)
+
+
+def create_functional_model() -> functional.FunctionalModel:
+  return test_models.build_functional_linear_regression(feature_dim=2)
 
 
 class ProximalClientWorkComputationTest(
@@ -52,26 +69,28 @@ class ProximalClientWorkComputationTest(
       ),
   )
   def test_type_properties(self, optimizer, weighting):
-    model_fn = model_examples.LinearRegression
-    client_work_process = proximal_client_work.build_model_delta_client_work(
-        model_fn,
-        optimizer,
-        weighting,
-        delta_l2_regularizer=0.1,
-        loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
+    model = create_functional_model()
+    client_work_process = (
+        proximal_client_work.build_functional_model_delta_client_work(
+            model=model,
+            optimizer=optimizer,
+            client_weighting=weighting,
+            delta_l2_regularizer=0.1,
+            loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
+        )
     )
     self.assertIsInstance(client_work_process, client_works.ClientWorkProcess)
 
     mw_type = model_weights.ModelWeights(
         trainable=federated_language.to_type(
-            [(np.float32, (2, 1)), np.float32]
+            [(np.float32, (2, 1)), (np.float32, (1,))]
         ),
-        non_trainable=federated_language.to_type([np.float32]),
+        non_trainable=federated_language.to_type([]),
     )
     expected_param_model_weights_type = federated_language.FederatedType(
         mw_type, federated_language.CLIENTS
     )
-    element_type = tensorflow_types.to_type(model_fn().input_spec)
+    element_type = tensorflow_types.to_type(model.input_spec)
     expected_param_data_type = federated_language.FederatedType(
         federated_language.SequenceType(element_type),
         federated_language.CLIENTS,
@@ -120,11 +139,11 @@ class ProximalClientWorkComputationTest(
         client_work_process.next.type_signature
     )
 
-  def test_created_model_raises(self):
+  def test_non_functional_model_raises(self):
     with self.assertRaises(TypeError):
-      proximal_client_work.build_model_delta_client_work(
-          model_examples.LinearRegression(),
-          sgdm.build_sgdm(1.0),
+      proximal_client_work.build_functional_model_delta_client_work(
+          model=create_functional_model,  # pyrefly: ignore[bad-argument-type]
+          optimizer=sgdm.build_sgdm(1.0),
           client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
           delta_l2_regularizer=0.1,
           loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
@@ -132,239 +151,13 @@ class ProximalClientWorkComputationTest(
 
   def test_negative_proximal_strength_raises(self):
     with self.assertRaises(ValueError):
-      proximal_client_work.build_model_delta_client_work(
-          model_examples.LinearRegression,
-          sgdm.build_sgdm(1.0),
+      proximal_client_work.build_functional_model_delta_client_work(
+          model=create_functional_model(),
+          optimizer=sgdm.build_sgdm(1.0),
           client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
           delta_l2_regularizer=-1.0,
           loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
       )
-
-
-def create_test_dataset() -> tf.data.Dataset:
-  # Create a dataset with 4 examples:
-  dataset = tf.data.Dataset.from_tensor_slices(
-      collections.OrderedDict(
-          x=[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]],
-          y=[[0.0], [0.0], [1.0], [1.0]],
-      )
-  )
-  # Repeat the dataset 3 times with batches of 3 examples, producing 3
-  # minibatches. Note that `batch` is required for this dataset to be useable,
-  # as it adds the batch dimension which is expected by the model.
-  return dataset.repeat(3).batch(3)
-
-
-def create_test_initial_weights() -> model_weights.ModelWeights:
-  return model_weights.ModelWeights(
-      trainable=[np.zeros([2, 1], np.float32), 0.0],
-      non_trainable=[0.0],
-  )
-
-
-def create_model():
-  return model_examples.LinearRegression(feature_dim=2)
-
-
-class ProximalClientWorkExecutionTest(tf.test.TestCase, parameterized.TestCase):
-  """Tests of the client work of FedProx using a common model and data."""
-
-  @parameterized.named_parameters(
-      (
-          'dataset_reduce_noclip_uniform',
-          loop_builder.LoopImplementation.DATASET_REDUCE,
-          0.1,
-          client_weight_lib.ClientWeighting.UNIFORM,
-      ),
-      (
-          'dataset_reduce_noclip_num_examples',
-          loop_builder.LoopImplementation.DATASET_REDUCE,
-          0.1,
-          client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-      ),
-      (
-          'dataset_iterator_noclip_uniform',
-          loop_builder.LoopImplementation.DATASET_ITERATOR,
-          0.1,
-          client_weight_lib.ClientWeighting.UNIFORM,
-      ),
-      (
-          'dataset_iterator_noclip_num_examples',
-          loop_builder.LoopImplementation.DATASET_ITERATOR,
-          0.1,
-          client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-      ),
-  )
-  def test_client_tf(self, loop_implementation, expected_norm, weighting):
-    client_tf = (
-        proximal_client_work.build_model_delta_update_with_tff_optimizer(
-            model_fn=create_model,
-            weighting=weighting,
-            delta_l2_regularizer=0.1,
-            loop_implementation=loop_implementation,
-        )
-    )
-    optimizer = sgdm.build_sgdm(learning_rate=0.1)
-    dataset = create_test_dataset()
-    client_result, model_output = self.evaluate(
-        client_tf(optimizer, create_test_initial_weights(), dataset)
-    )
-    # Both trainable parameters should have been updated, and we don't return
-    # the non-trainable variable.
-    for trainable_param in client_result.update:
-      self.assertAllGreater(np.linalg.norm(trainable_param), expected_norm)
-    if weighting == client_weight_lib.ClientWeighting.UNIFORM:
-      self.assertEqual(client_result.update_weight, 1.0)
-    else:
-      self.assertEqual(client_result.update_weight, 12.0)
-    self.assertEqual(model_output, {**model_output, **{'num_examples': 12}})
-    self.assertBetween(model_output['loss'][0], np.finfo(np.float32).eps, 10.0)
-
-  @parameterized.named_parameters(('_inf', np.inf), ('_nan', np.nan))
-  def test_non_finite_aggregation(self, bad_value):
-    client_tf = (
-        proximal_client_work.build_model_delta_update_with_tff_optimizer(
-            model_fn=create_model,
-            weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-            delta_l2_regularizer=0.1,
-            loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
-        )
-    )
-    optimizer = sgdm.build_sgdm(learning_rate=0.1)
-    dataset = create_test_dataset()
-    init_weights = create_test_initial_weights()
-    init_weights.trainable[1] = bad_value
-    client_outputs = client_tf(optimizer, init_weights, dataset)
-    self.assertEqual(self.evaluate(client_outputs[0].update_weight), 0.0)
-    self.assertAllClose(
-        self.evaluate(client_outputs[0].update), [[[0.0], [0.0]], 0.0]
-    )
-
-  def test_custom_metrics_aggregator(self):
-
-    def sum_then_finalize_then_times_two(metric_finalizers):
-
-      @federated_language.federated_computation
-      def aggregation_computation(client_local_unfinalized_metrics):
-        unfinalized_metrics_sum = federated_language.federated_sum(
-            client_local_unfinalized_metrics
-        )
-
-        @tensorflow_computation.tf_computation
-        def finalizer_computation(unfinalized_metrics):
-          finalized_metrics = collections.OrderedDict()
-          for metric_name, metric_finalizer in metric_finalizers.items():
-            finalized_metrics[metric_name] = (
-                metric_finalizer(unfinalized_metrics[metric_name]) * 2
-            )
-          return finalized_metrics
-
-        return federated_language.federated_map(
-            finalizer_computation, unfinalized_metrics_sum
-        )
-
-      return aggregation_computation
-
-    process = proximal_client_work.build_model_delta_client_work(
-        model_fn=create_model,
-        optimizer=sgdm.build_sgdm(1.0),
-        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-        delta_l2_regularizer=0.1,
-        metrics_aggregator=sum_then_finalize_then_times_two,
-        loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
-    )
-    client_model_weights = [create_test_initial_weights()]
-    client_data = [create_test_dataset()]
-    output = process.next(
-        process.initialize(), client_model_weights, client_data
-    )
-    # Train metrics should be multiplied by two by the custom aggregator.
-    self.assertEqual(output.measurements['train']['num_examples'], 24)
-
-  @parameterized.named_parameters(
-      ('dataset_iterator', loop_builder.LoopImplementation.DATASET_ITERATOR),
-      ('sdataset_reduce', loop_builder.LoopImplementation.DATASET_REDUCE),
-  )
-  @mock.patch.object(
-      loop_builder,
-      'build_training_loop',
-      wraps=loop_builder.build_training_loop,
-  )
-  def test_client_tf_dataset_reduce_fn(self, loop_implementation, mock_method):
-    client_tf = (
-        proximal_client_work.build_model_delta_update_with_tff_optimizer(
-            model_fn=create_model,
-            weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-            delta_l2_regularizer=0.1,
-            loop_implementation=loop_implementation,
-        )
-    )
-    optimizer = sgdm.build_sgdm(learning_rate=0.1)
-    dataset = create_test_dataset()
-    client_tf(optimizer, create_test_initial_weights(), dataset)
-    mock_method.assert_called_once_with(loop_implementation=loop_implementation)
-
-  def test_delta_regularizer_yields_smaller_model_delta(self):
-    small_delta_process = proximal_client_work.build_model_delta_client_work(
-        create_model,
-        sgdm.build_sgdm(1.0),
-        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-        delta_l2_regularizer=0.01,
-        loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
-    )
-    large_delta_process = proximal_client_work.build_model_delta_client_work(
-        create_model,
-        sgdm.build_sgdm(1.0),
-        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-        delta_l2_regularizer=1.0,
-        loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
-    )
-    client_data = [create_test_dataset()]
-    client_model_weights = [create_test_initial_weights()]
-
-    small_delta_output = small_delta_process.next(
-        small_delta_process.initialize(), client_model_weights, client_data
-    )
-    large_delta_output = large_delta_process.next(
-        large_delta_process.initialize(), client_model_weights, client_data
-    )
-
-    small_delta_update_norm = tf.linalg.global_norm(
-        tf.nest.flatten(small_delta_output.result[0].update)
-    )
-    large_delta_update_norm = tf.linalg.global_norm(
-        tf.nest.flatten(large_delta_output.result[0].update)
-    )
-    self.assertGreater(small_delta_update_norm, large_delta_update_norm)
-
-    self.assertEqual(
-        small_delta_output.measurements['train']['num_examples'],
-        large_delta_output.measurements['train']['num_examples'],
-    )
-
-  @parameterized.named_parameters(
-      ('tff_simple', sgdm.build_sgdm(1.0)),
-      ('tff_momentum', sgdm.build_sgdm(1.0, momentum=0.9)),
-  )
-  def test_execution_with_optimizer(self, optimizer):
-    client_work_process = proximal_client_work.build_model_delta_client_work(
-        create_model,
-        optimizer,
-        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-        delta_l2_regularizer=0.1,
-        loop_implementation=loop_builder.LoopImplementation.DATASET_REDUCE,
-    )
-    client_data = [create_test_dataset()]
-    client_model_weights = [create_test_initial_weights()]
-
-    state = client_work_process.initialize()
-    output = client_work_process.next(state, client_model_weights, client_data)
-
-    self.assertCountEqual(output.measurements.keys(), ['train'])
-
-
-def create_functional_model() -> functional.FunctionalModel:
-  return test_models.build_functional_linear_regression(feature_dim=2)
 
 
 class FunctionalProximalClientWorkExecutionTest(
@@ -623,14 +416,6 @@ class FunctionalProximalClientWorkExecutionTest(
             loop_implementation=loop_implementation,
         )
     )
-    variable_client_tf = (
-        proximal_client_work.build_model_delta_update_with_tff_optimizer(
-            model_fn=lambda: functional.model_from_functional(stateful_model),
-            weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-            delta_l2_regularizer=delta_l2_regularizer,
-            loop_implementation=loop_implementation,
-        )
-    )
     # Use non-zero initial trainable weights so scaling `preds * scale` changes
     # the gradients across batches.
     non_zero_weights = (
@@ -644,12 +429,6 @@ class FunctionalProximalClientWorkExecutionTest(
         optimizer, non_zero_weights, dataset
     )
     frozen_output, _ = frozen_client_tf(optimizer, non_zero_weights, dataset)
-    variable_output, _ = variable_client_tf(
-        optimizer,
-        model_weights.ModelWeights(*non_zero_weights),
-        dataset,
-    )
-    self.assertAllClose(stateful_output.update, variable_output.update)
     self.assertNotAllClose(stateful_output.update, frozen_output.update)
 
 

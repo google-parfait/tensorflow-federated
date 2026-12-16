@@ -17,7 +17,6 @@ from unittest import mock
 
 from absl.testing import parameterized
 import federated_language
-import keras
 import numpy as np
 import tensorflow as tf
 
@@ -35,10 +34,7 @@ from tensorflow_federated.python.learning import model_update_aggregator
 from tensorflow_federated.python.learning.algorithms import fed_avg
 from tensorflow_federated.python.learning.algorithms import mime
 from tensorflow_federated.python.learning.metrics import aggregator as metrics_aggregator
-from tensorflow_federated.python.learning.metrics import counters
 from tensorflow_federated.python.learning.models import functional
-from tensorflow_federated.python.learning.models import keras_utils
-from tensorflow_federated.python.learning.models import model_examples
 from tensorflow_federated.python.learning.models import model_weights
 from tensorflow_federated.python.learning.models import test_models
 from tensorflow_federated.python.learning.optimizers import adagrad
@@ -60,23 +56,23 @@ class MimeLiteClientWorkComputationTest(
       ('num_examples', client_weight_lib.ClientWeighting.NUM_EXAMPLES),
   )
   def test_type_properties(self, weighting):
-    model_fn = model_examples.LinearRegression
+    model = test_models.build_functional_linear_regression(feature_dim=2)
     optimizer = sgdm.build_sgdm(learning_rate=0.1, momentum=0.9)
-    client_work_process = mime._build_mime_lite_client_work(
-        model_fn, optimizer, weighting
+    client_work_process = mime._build_mime_lite_functional_client_work(
+        model, optimizer, weighting
     )
     self.assertIsInstance(client_work_process, client_works.ClientWorkProcess)
 
     mw_type = model_weights.ModelWeights(
         trainable=federated_language.to_type(
-            [(np.float32, (2, 1)), np.float32]
+            [(np.float32, (2, 1)), (np.float32, (1,))]
         ),
-        non_trainable=federated_language.to_type([np.float32]),
+        non_trainable=federated_language.to_type([]),
     )
     expected_param_model_weights_type = federated_language.FederatedType(
         mw_type, federated_language.CLIENTS
     )
-    element_type = tensorflow_types.to_type(model_fn().input_spec)
+    element_type = tensorflow_types.to_type(model.input_spec)
     expected_param_data_type = federated_language.FederatedType(
         federated_language.SequenceType(element_type),
         federated_language.CLIENTS,
@@ -137,33 +133,22 @@ class MimeLiteClientWorkComputationTest(
         client_work_process.next.type_signature
     )
 
-  def test_created_model_raises(self):
+  def test_non_functional_model_raises(self):
     with self.assertRaises(TypeError):
-      mime._build_mime_lite_client_work(
-          model_examples.LinearRegression(),
+      mime._build_mime_lite_functional_client_work(
+          lambda: 0,
           sgdm.build_sgdm(1.0),
           client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
       )
 
   def test_unweighted_full_gradient_aggregator_raises(self):
     with self.assertRaises(TypeError):
-      mime._build_mime_lite_client_work(
-          model_examples.LinearRegression(),
+      mime._build_mime_lite_functional_client_work(
+          test_models.build_functional_linear_regression(feature_dim=2),
           sgdm.build_sgdm(1.0),
           client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
           full_gradient_aggregator=mean.UnweightedMeanFactory(),
       )
-
-
-def _create_model():
-  return model_examples.LinearRegression(feature_dim=2)
-
-
-def _initial_weights():
-  return model_weights.ModelWeights(
-      trainable=[np.zeros([2, 1], np.float32), 0.0],
-      non_trainable=[0.0],
-  )
 
 
 def _create_dataset():
@@ -178,92 +163,6 @@ def _create_dataset():
   # minibatches. Note that `batch` is required for this dataset to be useable,
   # as it adds the batch dimension which is expected by the model.
   return dataset.repeat(3).batch(3)
-
-
-class MimeLiteClientWorkExecutionTest(tf.test.TestCase, parameterized.TestCase):
-
-  @parameterized.named_parameters(
-      ('dataset_reduce', loop_builder.LoopImplementation.DATASET_REDUCE),
-      ('dataset_iterator', loop_builder.LoopImplementation.DATASET_ITERATOR),
-  )
-  @mock.patch.object(
-      loop_builder,
-      'build_training_loop',
-      wraps=loop_builder.build_training_loop,
-  )
-  @tensorflow_test_utils.skip_test_for_multi_gpu
-  def test_client_tf_dataset_reduce_fn(self, loop_implementation, mock_method):
-    process = mime._build_mime_lite_client_work(
-        model_fn=_create_model,
-        optimizer=sgdm.build_sgdm(learning_rate=0.1, momentum=0.9),
-        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-        loop_implementation=loop_implementation,
-    )
-    client_data = [_create_dataset()]
-    client_model_weights = [_initial_weights()]
-    process.next(process.initialize(), client_model_weights, client_data)
-    mock_method.assert_called_once_with(loop_implementation=loop_implementation)
-
-  @parameterized.named_parameters(
-      ('adagrad', adagrad.build_adagrad(0.1)),
-      ('adam', adam.build_adam(0.1)),
-      ('rmsprop', rmsprop.build_rmsprop(0.1)),
-      ('sgd', sgdm.build_sgdm(0.1)),
-      ('sgdm', sgdm.build_sgdm(0.1, momentum=0.9)),
-      ('yogi', yogi.build_yogi(0.1)),
-  )
-  @tensorflow_test_utils.skip_test_for_multi_gpu
-  def test_execution_with_optimizer(self, optimizer):
-    process = mime._build_mime_lite_client_work(
-        _create_model,
-        optimizer,
-        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-    )
-    client_data = [_create_dataset()]
-    client_model_weights = [_initial_weights()]
-    state = process.initialize()
-    output = process.next(state, client_model_weights, client_data)
-    self.assertEqual(12, output.measurements['train']['num_examples'])
-
-  @tensorflow_test_utils.skip_test_for_multi_gpu
-  def test_custom_metrics_aggregator(self):
-
-    def sum_then_finalize_then_times_two(metric_finalizers):
-
-      @federated_language.federated_computation
-      def aggregation_computation(client_local_unfinalized_metrics):
-        unfinalized_metrics_sum = federated_language.federated_sum(
-            client_local_unfinalized_metrics
-        )
-
-        @tensorflow_computation.tf_computation
-        def finalizer_computation(unfinalized_metrics):
-          finalized_metrics = collections.OrderedDict()
-          for metric_name, metric_finalizer in metric_finalizers.items():
-            finalized_metrics[metric_name] = (
-                metric_finalizer(unfinalized_metrics[metric_name]) * 2
-            )
-          return finalized_metrics
-
-        return federated_language.federated_map(
-            finalizer_computation, unfinalized_metrics_sum
-        )
-
-      return aggregation_computation
-
-    process = mime._build_mime_lite_client_work(
-        model_fn=_create_model,
-        optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
-        client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-        metrics_aggregator=sum_then_finalize_then_times_two,
-    )
-    client_model_weights = [_initial_weights()]
-    client_data = [_create_dataset()]
-    output = process.next(
-        process.initialize(), client_model_weights, client_data
-    )
-    # Train metrics should be multiplied by two by the custom aggregator.
-    self.assertEqual(output.measurements['train']['num_examples'], 24)
 
 
 class MimeLiteFunctionalClientWorkExecutionTest(
@@ -366,17 +265,6 @@ class MimeLiteFunctionalClientWorkExecutionTest(
 class MimeLiteTest(tf.test.TestCase, parameterized.TestCase):
   """Tests construction of the Mime Lite training process."""
 
-  def test_construction_calls_model_fn(self):
-    # Assert that the process building does not call `model_fn` too many times.
-    # `model_fn` can potentially be expensive (loading weights, processing, etc
-    # ).
-    mock_model_fn = mock.Mock(side_effect=model_examples.LinearRegression)
-    mime.build_weighted_mime_lite(
-        model_fn=mock_model_fn,
-        base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
-    )
-    self.assertEqual(mock_model_fn.call_count, 3)
-
   @parameterized.named_parameters(
       ('dataset_reduce', loop_builder.LoopImplementation.DATASET_REDUCE),
       ('dataset_iterator', loop_builder.LoopImplementation.DATASET_ITERATOR),
@@ -388,7 +276,7 @@ class MimeLiteTest(tf.test.TestCase, parameterized.TestCase):
   )
   def test_client_tf_dataset_reduce_fn(self, loop_implementation, mock_method):
     mime.build_weighted_mime_lite(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(feature_dim=2),
         base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
         loop_implementation=loop_implementation,
     )
@@ -399,7 +287,7 @@ class MimeLiteTest(tf.test.TestCase, parameterized.TestCase):
       self, mock_mime_lite
   ):
     mime.build_unweighted_mime_lite(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(feature_dim=2),
         base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
     )
     self.assertEqual(mock_mime_lite.call_count, 1)
@@ -408,75 +296,79 @@ class MimeLiteTest(tf.test.TestCase, parameterized.TestCase):
   @mock.patch.object(factory_utils, 'as_weighted_aggregator')
   def test_aggregation_wrapper_called_by_unweighted(self, _, mock_as_weighted):
     mime.build_unweighted_mime_lite(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(feature_dim=2),
         base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
     )
     self.assertEqual(mock_as_weighted.call_count, 1)
 
-  def test_raises_on_non_callable_model_fn(self):
+  def test_raises_on_non_functional_model_fn(self):
     with self.assertRaises(TypeError):
       mime.build_weighted_mime_lite(
-          model_fn=model_examples.LinearRegression(),
+          model_fn=lambda: 0,
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
       )
 
   def test_raises_on_invalid_client_weighting(self):
     with self.assertRaises(TypeError):
       mime.build_weighted_mime_lite(
-          model_fn=model_examples.LinearRegression,
+          model_fn=test_models.build_functional_linear_regression(
+              feature_dim=2
+          ),
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           client_weighting='uniform',
       )
 
   def test_raises_on_invalid_distributor(self):
-    model_weights_type = model_weights.weights_type_from_model(
-        model_examples.LinearRegression
-    )
+    model = test_models.build_functional_linear_regression(feature_dim=2)
+    model_weights_type = model_weights.weights_type_from_model(model)
     distributor = distributors.build_broadcast_process(model_weights_type)
     invalid_distributor = iterative_process.IterativeProcess(
         distributor.initialize, distributor.next
     )
     with self.assertRaises(TypeError):
       mime.build_weighted_mime_lite(
-          model_fn=model_examples.LinearRegression,
+          model_fn=model,
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           model_distributor=invalid_distributor,
       )
 
   def test_weighted_mime_lite_raises_on_unweighted_aggregator(self):
+    model = test_models.build_functional_linear_regression(feature_dim=2)
     aggregator = model_update_aggregator.robust_aggregator(weighted=False)
     with self.assertRaisesRegex(TypeError, 'WeightedAggregationFactory'):
       mime.build_weighted_mime_lite(
-          model_fn=model_examples.LinearRegression,
+          model_fn=model,
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           model_aggregator=aggregator,
       )
     with self.assertRaisesRegex(TypeError, 'WeightedAggregationFactory'):
       mime.build_weighted_mime_lite(
-          model_fn=model_examples.LinearRegression,
+          model_fn=model,
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           full_gradient_aggregator=aggregator,
       )
 
   def test_unweighted_mime_lite_raises_on_weighted_aggregator(self):
+    model = test_models.build_functional_linear_regression(feature_dim=2)
     aggregator = model_update_aggregator.robust_aggregator(weighted=True)
     with self.assertRaisesRegex(TypeError, 'UnweightedAggregationFactory'):
       mime.build_unweighted_mime_lite(
-          model_fn=model_examples.LinearRegression,
+          model_fn=model,
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           model_aggregator=aggregator,
       )
     with self.assertRaisesRegex(TypeError, 'UnweightedAggregationFactory'):
       mime.build_unweighted_mime_lite(
-          model_fn=model_examples.LinearRegression,
+          model_fn=model,
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           full_gradient_aggregator=aggregator,
       )
 
   def test_weighted_mime_lite_with_only_secure_aggregation(self):
+    model = test_models.build_functional_linear_regression(feature_dim=2)
     aggregator = model_update_aggregator.secure_aggregator(weighted=True)
     learning_process = mime.build_weighted_mime_lite(
-        model_examples.LinearRegression,
+        model,
         base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
         model_aggregator=aggregator,
         full_gradient_aggregator=aggregator,
@@ -489,9 +381,10 @@ class MimeLiteTest(tf.test.TestCase, parameterized.TestCase):
     )
 
   def test_unweighted_mime_lite_with_only_secure_aggregation(self):
+    model = test_models.build_functional_linear_regression(feature_dim=2)
     aggregator = model_update_aggregator.secure_aggregator(weighted=False)
     learning_process = mime.build_unweighted_mime_lite(
-        model_examples.LinearRegression,
+        model,
         base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
         model_aggregator=aggregator,
         full_gradient_aggregator=aggregator,
@@ -506,14 +399,15 @@ class MimeLiteTest(tf.test.TestCase, parameterized.TestCase):
   @tensorflow_test_utils.skip_test_for_multi_gpu
   def test_equivalent_to_vanilla_fed_avg(self):
     # Mime Lite with no-momentum SGD should reduce to FedAvg.
+    model = test_models.build_functional_linear_regression(feature_dim=2)
     mime_process = mime.build_weighted_mime_lite(
-        model_fn=_create_model, base_optimizer=sgdm.build_sgdm(0.1)
+        model_fn=model, base_optimizer=sgdm.build_sgdm(0.1)
     )
     fed_avg_process = fed_avg.build_weighted_fed_avg(
-        model_fn=_create_model, client_optimizer_fn=sgdm.build_sgdm(0.1)
+        model_fn=model, client_optimizer_fn=sgdm.build_sgdm(0.1)
     )
 
-    client_data = [_create_dataset()]
+    client_data = [_create_dataset().map(lambda d: (d['x'], d['y']))]
     mime_state = mime_process.initialize()
     fed_avg_state = fed_avg_process.initialize()
 
@@ -546,12 +440,12 @@ class MimeLiteTest(tf.test.TestCase, parameterized.TestCase):
   @tensorflow_test_utils.skip_test_for_multi_gpu
   def test_execution_with_optimizers(self, base_optimizer, server_optimizer):
     learning_process = mime.build_weighted_mime_lite(
-        model_fn=_create_model,
+        model_fn=test_models.build_functional_linear_regression(feature_dim=2),
         base_optimizer=base_optimizer,
         server_optimizer=server_optimizer,
     )
 
-    client_data = [_create_dataset()]
+    client_data = [_create_dataset().map(lambda d: (d['x'], d['y']))]
     state = learning_process.initialize()
 
     for _ in range(3):
@@ -560,14 +454,91 @@ class MimeLiteTest(tf.test.TestCase, parameterized.TestCase):
       metrics = output.metrics
       self.assertEqual(12, metrics['client_work']['train']['num_examples'])
 
+  @tensorflow_test_utils.skip_test_for_multi_gpu
+  def test_functional_advances_non_trainable_state_across_batches(self):
+    feature_dim = 2
+    learning_rate = 0.1
+    momentum = 0.9
+    server_lr = 1.0
+    base_model = test_models.build_functional_linear_regression(
+        feature_dim=feature_dim
+    )
+    initial_weights = (
+        (
+            np.ones([feature_dim, 1], dtype=np.float32),
+            np.zeros([1], dtype=np.float32),
+        ),
+        (np.float32(1.0),),
+    )
+
+    @tf.function
+    def forward_pass_on_batch(weights, x, training):
+      preds = base_model.predict_on_batch(
+          (weights[0], ()), x, training=training
+      )
+      (scale,) = weights[1]
+      next_scale = scale + 1.0 if training else scale
+      return preds * scale, (next_scale,)
+
+    @tf.function
+    def predict_on_batch(weights, x, training):
+      return forward_pass_on_batch(weights, x, training)[0]
+
+    stateful_model = functional.FunctionalModel(
+        initial_weights=initial_weights,
+        predict_on_batch_fn=predict_on_batch,
+        forward_pass_on_batch_fn=forward_pass_on_batch,
+        loss_fn=base_model.loss,
+        metrics_fns=(
+            base_model.initialize_metrics_state,
+            base_model.update_metrics_state,
+            base_model.finalize_metrics,
+        ),
+        input_spec=base_model.input_spec,
+    )
+    frozen_model = functional.FunctionalModel(
+        initial_weights=initial_weights,
+        predict_on_batch_fn=predict_on_batch,
+        loss_fn=base_model.loss,
+        metrics_fns=(
+            base_model.initialize_metrics_state,
+            base_model.update_metrics_state,
+            base_model.finalize_metrics,
+        ),
+        input_spec=base_model.input_spec,
+    )
+    base_optimizer = sgdm.build_sgdm(learning_rate, momentum)
+    server_optimizer = sgdm.build_sgdm(server_lr)
+
+    stateful_process = mime.build_weighted_mime_lite(
+        model_fn=stateful_model,
+        base_optimizer=base_optimizer,
+        server_optimizer=server_optimizer,
+    )
+    frozen_process = mime.build_weighted_mime_lite(
+        model_fn=frozen_model,
+        base_optimizer=base_optimizer,
+        server_optimizer=server_optimizer,
+    )
+
+    client_data = [_create_dataset().map(lambda d: (d['x'], d['y']))]
+    stateful_state = stateful_process.initialize()
+    frozen_state = frozen_process.initialize()
+    stateful_output = stateful_process.next(stateful_state, client_data)
+    frozen_output = frozen_process.next(frozen_state, client_data)
+    self.assertNotAllClose(
+        stateful_output.state.global_model_weights.trainable,
+        frozen_output.state.global_model_weights.trainable,
+    )
+
 
 class ScheduledMimeLiteTest(tf.test.TestCase):
   """Tests the Mime Lite training process with learning rate scheduling."""
 
-  def test_raises_on_non_callable_model_fn(self):
+  def test_raises_on_non_functional_model_fn(self):
     with self.assertRaises(TypeError):
       mime.build_mime_lite_with_optimizer_schedule(
-          model_fn=model_examples.LinearRegression(),
+          model_fn=lambda: 0,
           learning_rate_fn=lambda x: tf.constant(0.1),
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
       )
@@ -575,7 +546,9 @@ class ScheduledMimeLiteTest(tf.test.TestCase):
   def test_raises_on_non_callable_learning_rate_fn(self):
     with self.assertRaises(TypeError):
       mime.build_mime_lite_with_optimizer_schedule(
-          model_fn=model_examples.LinearRegression,
+          model_fn=test_models.build_functional_linear_regression(
+              feature_dim=2
+          ),
           learning_rate_fn=tf.constant(0.1),
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
       )
@@ -583,40 +556,42 @@ class ScheduledMimeLiteTest(tf.test.TestCase):
   def test_raises_on_invalid_client_weighting(self):
     with self.assertRaises(TypeError):
       mime.build_mime_lite_with_optimizer_schedule(
-          model_fn=model_examples.LinearRegression,
+          model_fn=test_models.build_functional_linear_regression(
+              feature_dim=2
+          ),
           learning_rate_fn=lambda x: tf.constant(0.1),
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           client_weighting='uniform',
       )
 
   def test_raises_on_invalid_distributor(self):
-    model_weights_type = model_weights.weights_type_from_model(
-        model_examples.LinearRegression
-    )
+    model = test_models.build_functional_linear_regression(feature_dim=2)
+    model_weights_type = model_weights.weights_type_from_model(model)
     distributor = distributors.build_broadcast_process(model_weights_type)
     invalid_distributor = iterative_process.IterativeProcess(
         distributor.initialize, distributor.next
     )
     with self.assertRaises(TypeError):
       mime.build_mime_lite_with_optimizer_schedule(
-          model_fn=model_examples.LinearRegression,
+          model_fn=model,
           learning_rate_fn=lambda x: tf.constant(0.1),
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           model_distributor=invalid_distributor,
       )
 
   def test_raises_on_unweighted_aggregator(self):
+    model = test_models.build_functional_linear_regression(feature_dim=2)
     aggregator = model_update_aggregator.robust_aggregator(weighted=False)
     with self.assertRaisesRegex(TypeError, 'WeightedAggregationFactory'):
       mime.build_mime_lite_with_optimizer_schedule(
-          model_fn=model_examples.LinearRegression,
+          model_fn=model,
           learning_rate_fn=lambda x: tf.constant(0.1),
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           model_aggregator=aggregator,
       )
     with self.assertRaisesRegex(TypeError, 'WeightedAggregationFactory'):
       mime.build_mime_lite_with_optimizer_schedule(
-          model_fn=model_examples.LinearRegression,
+          model_fn=model,
           learning_rate_fn=lambda x: tf.constant(0.1),
           base_optimizer=sgdm.build_sgdm(learning_rate=0.01, momentum=0.9),
           full_gradient_aggregator=aggregator,
@@ -628,12 +603,12 @@ class ScheduledMimeLiteTest(tf.test.TestCase):
         side_effect=lambda x: tf.cast(x, tf.float32)
     )
     mime_process = mime.build_mime_lite_with_optimizer_schedule(
-        model_fn=_create_model,
+        model_fn=test_models.build_functional_linear_regression(feature_dim=2),
         learning_rate_fn=mock_learning_rate_fn,
         base_optimizer=sgdm.build_sgdm(0.1),
     )
 
-    client_data = [_create_dataset()]
+    client_data = [_create_dataset().map(lambda d: (d['x'], d['y']))]
     mime_state = mime_process.initialize()
     self.assertEqual(
         mime_state.client_work[1][0][optimizer_base.LEARNING_RATE_KEY], 0.0
@@ -648,136 +623,6 @@ class ScheduledMimeLiteTest(tf.test.TestCase):
       )
 
     self.assertEqual(mock_learning_rate_fn.call_count, 2)
-
-
-class FunctionalMimeLiteTest(tf.test.TestCase, parameterized.TestCase):
-
-  @parameterized.named_parameters(
-      ('sgdm_sgd', sgdm.build_sgdm(0.1, 0.9), sgdm.build_sgdm(1.0)),
-      ('sgdm_sgdm', sgdm.build_sgdm(0.1, 0.9), sgdm.build_sgdm(1.0, 0.9)),
-      ('sgdm_adam', sgdm.build_sgdm(0.1, 0.9), adam.build_adam(1.0)),
-      ('adagrad_sgdm', adagrad.build_adagrad(0.1), sgdm.build_sgdm(1.0, 0.9)),
-  )
-  @tensorflow_test_utils.skip_test_for_multi_gpu
-  def test_functional_matches_variable_model(
-      self, base_optimizer, server_optimizer
-  ):
-    dataset = _create_dataset()
-
-    def create_keras_model():
-      return keras.Sequential([
-          keras.layers.InputLayer(shape=(2,)),
-          keras.layers.Dense(
-              units=1, kernel_initializer='zeros', bias_initializer='zeros'
-          ),
-      ])
-
-    def create_functional_model():
-      return functional.functional_model_from_keras(
-          create_keras_model(),
-          loss_fn=keras.losses.MeanSquaredError(),
-          input_spec=dataset.element_spec,
-          metrics_constructor=collections.OrderedDict(
-              loss=keras.metrics.MeanSquaredError,
-              num_examples=counters.NumExamplesCounter,
-              num_batches=counters.NumBatchesCounter,
-          ),
-      )
-
-    def create_tff_model():
-      return keras_utils.from_keras_model(
-          create_keras_model(),
-          loss=keras.losses.MeanSquaredError(),
-          input_spec=dataset.element_spec,
-      )
-
-    functional_learning_process = mime.build_weighted_mime_lite(
-        model_fn=create_functional_model(),
-        base_optimizer=base_optimizer,
-        server_optimizer=server_optimizer,
-    )
-    variable_learning_process = mime.build_weighted_mime_lite(
-        model_fn=create_tff_model,
-        base_optimizer=base_optimizer,
-        server_optimizer=server_optimizer,
-    )
-
-    variable_state = variable_learning_process.initialize()
-    functional_state = functional_learning_process.initialize()
-
-    named_client_data = [dataset]
-    for round_num in range(10):
-      variable_output = variable_learning_process.next(
-          variable_state, named_client_data
-      )
-      variable_state = variable_output.state
-      functional_output = functional_learning_process.next(
-          functional_state, named_client_data
-      )
-      functional_state = functional_output.state
-      self.assertAllClose(
-          variable_output.metrics,
-          functional_output.metrics,
-          msg=f'Round {round_num}',
-      )
-      self.assertAllClose(
-          variable_state,
-          functional_state,
-          msg=f'Round {round_num}',
-      )
-
-  @tensorflow_test_utils.skip_test_for_multi_gpu
-  def test_functional_with_dropout_matches_variable_model(self):
-    dataset = _create_dataset()
-    feature_dim = 2
-    dropout_rate = 0.5
-    dropout_seed = 42
-    learning_rate = 0.1
-    momentum = 0.9
-    server_lr = 1.0
-
-    keras_model = keras.Sequential([
-        keras.layers.InputLayer(shape=(feature_dim,)),
-        keras.layers.Dropout(dropout_rate, seed=dropout_seed),
-        keras.layers.Dense(
-            units=1, kernel_initializer='ones', bias_initializer='zeros'
-        ),
-    ])
-    functional_model = functional.functional_model_from_keras(
-        keras_model,
-        loss_fn=keras.losses.MeanSquaredError(),
-        input_spec=dataset.element_spec,
-        metrics_constructor=collections.OrderedDict(
-            loss=keras.metrics.MeanSquaredError
-        ),
-    )
-    base_optimizer = sgdm.build_sgdm(learning_rate, momentum)
-    server_optimizer = sgdm.build_sgdm(server_lr)
-
-    functional_learning_process = mime.build_weighted_mime_lite(
-        model_fn=functional_model,
-        base_optimizer=base_optimizer,
-        server_optimizer=server_optimizer,
-    )
-    variable_learning_process = mime.build_weighted_mime_lite(
-        model_fn=lambda: functional.model_from_functional(
-            functional_model,
-            [keras.metrics.MeanSquaredError],
-        ),
-        base_optimizer=base_optimizer,
-        server_optimizer=server_optimizer,
-    )
-
-    functional_state = functional_learning_process.initialize()
-    variable_state = variable_learning_process.initialize()
-    functional_output = functional_learning_process.next(
-        functional_state, [dataset]
-    )
-    variable_output = variable_learning_process.next(variable_state, [dataset])
-    self.assertAllClose(
-        functional_output.state.global_model_weights.trainable,
-        variable_output.state.global_model_weights.trainable,
-    )
 
 
 if __name__ == '__main__':

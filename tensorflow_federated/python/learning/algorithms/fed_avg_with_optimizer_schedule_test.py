@@ -23,35 +23,11 @@ from tensorflow_federated.python.learning import loop_builder
 from tensorflow_federated.python.learning import model_update_aggregator
 from tensorflow_federated.python.learning.algorithms import fed_avg_with_optimizer_schedule
 from tensorflow_federated.python.learning.metrics import aggregator
-from tensorflow_federated.python.learning.models import model_examples
 from tensorflow_federated.python.learning.models import test_models
 from tensorflow_federated.python.learning.optimizers import sgdm
 
 
 class ClientScheduledFedAvgTest(parameterized.TestCase):
-
-  @parameterized.product(
-      optimizer_fn=[
-          lambda x: sgdm.build_sgdm(learning_rate=x),
-      ],
-      aggregation_factory=[
-          model_update_aggregator.robust_aggregator,
-          model_update_aggregator.secure_aggregator,
-      ],
-  )
-  def test_construction_calls_model_fn(self, optimizer_fn, aggregation_factory):
-    # Assert that the process building does not call `model_fn` too many times.
-    # `model_fn` can potentially be expensive (loading weights, processing, etc
-    # ).
-    learning_rate_fn = lambda x: 0.1
-    mock_model_fn = mock.Mock(side_effect=model_examples.LinearRegression)
-    fed_avg_with_optimizer_schedule.build_weighted_fed_avg_with_optimizer_schedule(
-        model_fn=mock_model_fn,
-        client_learning_rate_fn=learning_rate_fn,
-        client_optimizer_fn=optimizer_fn,
-        model_aggregator=aggregation_factory(),
-    )
-    self.assertEqual(mock_model_fn.call_count, 3)
 
   def test_construction_of_functional_model(self):
     learning_rate_fn = lambda x: 0.1
@@ -74,7 +50,7 @@ class ClientScheduledFedAvgTest(parameterized.TestCase):
     client_learning_rate_fn = lambda x: 0.5
     client_optimizer_fn = lambda x: sgdm.build_sgdm()
     fed_avg_with_optimizer_schedule.build_weighted_fed_avg_with_optimizer_schedule(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(),
         client_learning_rate_fn=client_learning_rate_fn,
         client_optimizer_fn=client_optimizer_fn,
         loop_implementation=loop_implementation,
@@ -85,7 +61,7 @@ class ClientScheduledFedAvgTest(parameterized.TestCase):
     mock_learning_rate_fn = mock.Mock(side_effect=lambda x: 1.0)
     optimizer_fn = lambda x: sgdm.build_sgdm()
     fed_avg_with_optimizer_schedule.build_weighted_fed_avg_with_optimizer_schedule(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(),
         client_learning_rate_fn=mock_learning_rate_fn,
         client_optimizer_fn=optimizer_fn,
     )
@@ -99,7 +75,7 @@ class ClientScheduledFedAvgTest(parameterized.TestCase):
     learning_rate_fn = lambda x: 0.5
     mock_optimizer_fn = mock.Mock(side_effect=lambda x: sgdm.build_sgdm())
     fed_avg_with_optimizer_schedule.build_weighted_fed_avg_with_optimizer_schedule(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(),
         client_learning_rate_fn=learning_rate_fn,
         client_optimizer_fn=mock_optimizer_fn,
     )
@@ -115,7 +91,7 @@ class ClientScheduledFedAvgTest(parameterized.TestCase):
       return tf.cond(tf.less(round_num, 2), lambda: 0.1, lambda: 0.01)
 
     fed_avg_with_optimizer_schedule.build_weighted_fed_avg_with_optimizer_schedule(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(),
         client_learning_rate_fn=learning_rate_fn,
         client_optimizer_fn=lambda x: sgdm.build_sgdm(),
     )
@@ -129,23 +105,23 @@ class ClientScheduledFedAvgTest(parameterized.TestCase):
         return 0.01
 
     fed_avg_with_optimizer_schedule.build_weighted_fed_avg_with_optimizer_schedule(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(),
         client_learning_rate_fn=learning_rate_fn,
         client_optimizer_fn=lambda x: sgdm.build_sgdm(),
     )
 
-  def test_raises_on_non_callable_model_fn(self):
+  def test_raises_on_non_functional_model_fn(self):
     with self.assertRaises(TypeError):
       fed_avg_with_optimizer_schedule.build_weighted_fed_avg_with_optimizer_schedule(
-          model_fn=model_examples.LinearRegression(),
+          model_fn=test_models.build_functional_linear_regression,  # pyrefly: ignore[bad-argument-type]
           client_learning_rate_fn=lambda x: 0.1,
           client_optimizer_fn=lambda _: sgdm.build_sgdm(),
       )
 
   def test_construction_with_only_secure_aggregation(self):
-    model_fn = model_examples.LinearRegression
+    model = test_models.build_functional_linear_regression()
     learning_process = fed_avg_with_optimizer_schedule.build_weighted_fed_avg_with_optimizer_schedule(
-        model_fn,
+        model,
         client_learning_rate_fn=lambda x: 0.5,
         client_optimizer_fn=lambda x: sgdm.build_sgdm(),
         model_aggregator=model_update_aggregator.secure_aggregator(
@@ -161,7 +137,7 @@ class ClientScheduledFedAvgTest(parameterized.TestCase):
 
   def test_measurements_include_client_learning_rate(self):
     client_work = fed_avg_with_optimizer_schedule.build_scheduled_client_work(
-        model_fn=model_examples.LinearRegression,
+        model_fn=test_models.build_functional_linear_regression(),
         learning_rate_fn=lambda x: 1.0,
         optimizer_fn=lambda _: sgdm.build_sgdm(),
         metrics_aggregator=aggregator.sum_then_finalize,

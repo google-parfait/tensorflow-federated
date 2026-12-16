@@ -20,8 +20,7 @@ Manzil Zaheer, Maziar Sanjabi, Ameet Talwalkar, and Virginia Smith. MLSys 2020.
 See https://arxiv.org/abs/1812.06127 for the full paper.
 """
 
-from collections.abc import Callable
-from typing import Optional, Union
+from typing import Optional
 
 from absl import logging
 import federated_language
@@ -39,7 +38,6 @@ from tensorflow_federated.python.learning.metrics import aggregator as metric_ag
 from tensorflow_federated.python.learning.metrics import types
 from tensorflow_federated.python.learning.models import functional
 from tensorflow_federated.python.learning.models import model_weights
-from tensorflow_federated.python.learning.models import variable
 from tensorflow_federated.python.learning.optimizers import optimizer as optimizer_base
 from tensorflow_federated.python.learning.optimizers import sgdm
 from tensorflow_federated.python.learning.templates import apply_optimizer_finalizer
@@ -52,9 +50,7 @@ DEFAULT_SERVER_OPTIMIZER_FN = sgdm.build_sgdm(learning_rate=1.0)
 
 
 def build_weighted_fed_prox(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     proximal_strength: float,
     client_optimizer_fn: optimizer_base.Optimizer,
     server_optimizer_fn: optimizer_base.Optimizer = DEFAULT_SERVER_OPTIMIZER_FN,
@@ -118,13 +114,7 @@ def build_weighted_fed_prox(
   or server optimizers.
 
   Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of a
-      `tff.learning.models.FunctionalModel`. When passing a callable, the
-      callable must *not* capture TensorFlow tensors or variables and use them.
-      The model must be constructed entirely from scratch on each invocation,
-      returning the same pre-constructed model each call will result in an
-      error.
+    model_fn: An instance of `tff.learning.models.FunctionalModel`.
     proximal_strength: A nonnegative float representing the parameter of
       FedProx's regularization term. When set to `0.0`, the algorithm reduces to
       FedAvg. Higher values prevent clients from moving too far from the server
@@ -142,12 +132,10 @@ def build_weighted_fed_prox(
       used to aggregate client updates on the server. If `None`, this is set to
       `tff.aggregators.MeanFactory`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics. If `None`, this is set to
       `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.
@@ -169,39 +157,24 @@ def build_weighted_fed_prox(
         'proximal_strength is set to 0.0, which means FedProx will'
         ' behave as FedAvg. Is this intentional?'
     )
-  if not isinstance(model_fn, Callable):
-    if not isinstance(model_fn, functional.FunctionalModel):
-      raise TypeError(
-          'If `model_fn` is not a callable, it must be an instance of '
-          f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
-      )
-    if not isinstance(client_optimizer_fn, optimizer_base.Optimizer):
-      raise TypeError(
-          'When `model_fn` is a `tff.learning.models.FunctionalModel`, the '
-          '`client_optimizer_fn` must be a `tff.learning.optimizers.Optimizer`.'
-          f'Got {type(client_optimizer_fn)}.'
-      )
+  if not isinstance(model_fn, functional.FunctionalModel):
+    raise TypeError(
+        '`model_fn` must be an instance of '
+        f'tff.learning.models.FunctionalModel. Got {type(model_fn)}'
+    )
+  if not isinstance(client_optimizer_fn, optimizer_base.Optimizer):
+    raise TypeError(
+        '`client_optimizer_fn` must be a `tff.learning.optimizers.Optimizer`.'
+        f'Got {type(client_optimizer_fn)}.'
+    )
 
-    @tensorflow_computation.tf_computation()
-    def initial_model_weights_fn():
-      trainable_weights, non_trainable_weights = model_fn.initial_weights
-      return model_weights.ModelWeights(
-          tuple(tf.convert_to_tensor(w) for w in trainable_weights),
-          tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
-      )
-
-  else:
-
-    @tensorflow_computation.tf_computation()
-    def initial_model_weights_fn():
-      model = model_fn()
-      if not isinstance(model, variable.VariableModel):
-        raise TypeError(
-            'When `model_fn` is a callable, it returns instances of'
-            ' tff.learning.models.VariableModel. Instead callable returned'
-            f' type: {type(model)}'
-        )
-      return model_weights.ModelWeights.from_model(model)
+  @tensorflow_computation.tf_computation()
+  def initial_model_weights_fn():
+    trainable_weights, non_trainable_weights = model_fn.initial_weights
+    return model_weights.ModelWeights(
+        tuple(tf.convert_to_tensor(w) for w in trainable_weights),
+        tuple(tf.convert_to_tensor(w) for w in non_trainable_weights),
+    )
 
   model_weights_type = initial_model_weights_fn.type_signature.result
   if model_distributor is None:
@@ -228,24 +201,14 @@ def build_weighted_fed_prox(
 
   if metrics_aggregator is None:
     metrics_aggregator = metric_aggregator.sum_then_finalize
-  if not callable(model_fn):
-    client_work = proximal_client_work.build_functional_model_delta_client_work(
-        model=model_fn,
-        optimizer=client_optimizer_fn,
-        client_weighting=client_weighting,  # pyrefly: ignore[bad-argument-type]
-        delta_l2_regularizer=proximal_strength,
-        metrics_aggregator=metrics_aggregator,
-        loop_implementation=loop_implementation,
-    )
-  else:
-    client_work = proximal_client_work.build_model_delta_client_work(
-        model_fn=model_fn,
-        optimizer=client_optimizer_fn,
-        client_weighting=client_weighting,  # pyrefly: ignore[bad-argument-type]
-        delta_l2_regularizer=proximal_strength,
-        metrics_aggregator=metrics_aggregator,
-        loop_implementation=loop_implementation,
-    )
+  client_work = proximal_client_work.build_functional_model_delta_client_work(
+      model=model_fn,
+      optimizer=client_optimizer_fn,
+      client_weighting=client_weighting,  # pyrefly: ignore[bad-argument-type]
+      delta_l2_regularizer=proximal_strength,
+      metrics_aggregator=metrics_aggregator,
+      loop_implementation=loop_implementation,
+  )
   finalizer = apply_optimizer_finalizer.build_apply_optimizer_finalizer(
       server_optimizer_fn, model_weights_type
   )
@@ -259,9 +222,7 @@ def build_weighted_fed_prox(
 
 
 def build_unweighted_fed_prox(
-    model_fn: Union[
-        Callable[[], variable.VariableModel], functional.FunctionalModel
-    ],
+    model_fn: functional.FunctionalModel,
     proximal_strength: float,
     client_optimizer_fn: optimizer_base.Optimizer,
     server_optimizer_fn: optimizer_base.Optimizer = DEFAULT_SERVER_OPTIMIZER_FN,
@@ -322,13 +283,7 @@ def build_unweighted_fed_prox(
   or server optimizers.
 
   Args:
-    model_fn: A no-arg function that returns a
-      `tff.learning.models.VariableModel`, or an instance of a
-      `tff.learning.models.FunctionalModel`. When passing a callable, the
-      callable must *not* capture TensorFlow tensors or variables and use them.
-      The model must be constructed entirely from scratch on each invocation,
-      returning the same pre-constructed model each call will result in an
-      error.
+    model_fn: An instance of `tff.learning.models.FunctionalModel`.
     proximal_strength: A nonnegative float representing the parameter of
       FedProx's regularization term. When set to `0.0`, the algorithm reduces to
       FedAvg. Higher values prevent clients from moving too far from the server
@@ -343,12 +298,10 @@ def build_unweighted_fed_prox(
       used to aggregate client updates on the server. If `None`, this is set to
       `tff.aggregators.UnweightedMeanFactory`.
     metrics_aggregator: A function that takes in the metric finalizers (i.e.,
-      `tff.learning.models.VariableModel.metric_finalizers()`) and a
-      `federated_language.StructWithPythonType` of the unfinalized metrics
-      (i.e., the TFF type of
-      `tff.learning.models.VariableModel.report_local_unfinalized_metrics()`),
-      and returns a `federated_language.Computation` for aggregating the
-      unfinalized metrics. If `None`, this is set to
+      `tff.learning.models.FunctionalModel.finalize_metrics`) and a
+      `federated_language.StructWithPythonType` of the unfinalized metrics, and
+      returns a `federated_language.Computation` for aggregating the unfinalized
+      metrics. If `None`, this is set to
       `tff.learning.metrics.sum_then_finalize`.
     loop_implementation: Changes the implementation of the training loop
       generated. See `tff.learning.LoopImplementation` for more details.

@@ -16,6 +16,7 @@ import collections
 
 from absl.testing import parameterized
 import federated_language
+import keras
 import numpy as np
 import tensorflow as tf
 
@@ -26,7 +27,6 @@ from tensorflow_federated.python.core.environments.tensorflow_frontend import te
 from tensorflow_federated.python.core.templates import measured_process
 from tensorflow_federated.python.learning import client_weight_lib
 from tensorflow_federated.python.learning.models import functional
-from tensorflow_federated.python.learning.models import keras_utils
 from tensorflow_federated.python.learning.models import model_examples
 from tensorflow_federated.python.learning.models import model_weights as model_weights_lib
 from tensorflow_federated.python.learning.models import test_models
@@ -313,63 +313,33 @@ class ComposeLearningProcessTest(tf.test.TestCase):
 
 class VanillaFedAvgTest(tf.test.TestCase, parameterized.TestCase):
 
-  def _test_data(self, use_functional_model: bool = False):
-    if use_functional_model:
-      return tf.data.Dataset.from_tensor_slices((
-          [[1.0, 2.0], [3.0, 4.0]],
-          [[5.0], [6.0]],
-      )).batch(2)
-    return tf.data.Dataset.from_tensor_slices(
-        collections.OrderedDict(
-            x=[[1.0, 2.0], [3.0, 4.0]],
-            y=[[5.0], [6.0]],
-        )
-    ).batch(2)
+  def _test_data(self):
+    return tf.data.Dataset.from_tensor_slices((
+        [[1.0, 2.0], [3.0, 4.0]],
+        [[5.0], [6.0]],
+    )).batch(2)
 
   def _test_batch_loss(self, model, weights):
-    if isinstance(model, functional.FunctionalModel):
-      weights_tuple = (weights.trainable, weights.non_trainable)
-      loss = None
-      for x, y in self._test_data(use_functional_model=True).take(1):
-        batch_output = model.predict_on_batch(weights_tuple, x, training=False)
-        loss = model.loss(batch_output, y)
-      return loss
-    tf.nest.map_structure(
-        lambda w, v: w.assign(v),
-        model_weights_lib.ModelWeights.from_model(model),
-        weights,
-    )
-    batch_output = None
-    for batch in self._test_data(use_functional_model=False).take(1):
-      batch_output = model.forward_pass(batch, training=False)
-    return batch_output.loss  # pyrefly: ignore[missing-attribute]
+    weights_tuple = (weights.trainable, weights.non_trainable)
+    loss = None
+    for x, y in self._test_data().take(1):
+      batch_output = model.predict_on_batch(weights_tuple, x, training=False)
+      loss = model.loss(batch_output, y)
+    return loss
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_loss_decreases(self, use_functional_model):
-    if use_functional_model:
-      model_fn = test_models.build_functional_linear_regression()
-      test_model = model_fn
-      client_lr = 0.05
-    else:
-      model_fn = model_examples.LinearRegression
-      test_model = model_fn()
-      client_lr = 0.1
+  def test_loss_decreases(self):
+    model = test_models.build_functional_linear_regression()
     fedavg = composers.build_basic_fedavg_process(
-        model_fn=model_fn, client_learning_rate=client_lr
+        model_fn=model, client_learning_rate=0.05
     )
-    client_data = [
-        self._test_data(use_functional_model=use_functional_model)
-    ] * 3
+    client_data = [self._test_data()] * 3
     state = fedavg.initialize()
-    last_loss = self._test_batch_loss(test_model, state.global_model_weights)
+    last_loss = self._test_batch_loss(model, state.global_model_weights)
     for _ in range(5):
       fedavg_result = fedavg.next(state, client_data)
       state = fedavg_result.state
       metrics = fedavg_result.metrics
-      loss = self._test_batch_loss(test_model, state.global_model_weights)
+      loss = self._test_batch_loss(model, state.global_model_weights)
       self.assertLess(loss, last_loss)
       last_loss = loss
     self.assertIsInstance(state, composers.LearningAlgorithmState)
@@ -382,62 +352,31 @@ class VanillaFedAvgTest(tf.test.TestCase, parameterized.TestCase):
     ]:
       self.assertIn(key, metrics)
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_get_set_model_weights_roundtrip(self, use_functional_model):
-    model_fn = (
-        test_models.build_functional_linear_regression()
-        if use_functional_model
-        else model_examples.LinearRegression
-    )
+  def test_get_set_model_weights_roundtrip(self):
+    model = test_models.build_functional_linear_regression()
     fedavg = composers.build_basic_fedavg_process(
-        model_fn=model_fn, client_learning_rate=0.1
+        model_fn=model, client_learning_rate=0.1
     )
     state = fedavg.initialize()
     model_weights = fedavg.get_model_weights(state)
     new_state = fedavg.set_model_weights(state, model_weights)
     self.assertAllClose(tf.nest.flatten(state), tf.nest.flatten(new_state))
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_get_set_model_weights_keras_model(self, use_functional_model):
-    if use_functional_model:
-      keras_model = (
-          model_examples.build_linear_regression_keras_functional_model()
-      )
-      model_fn = functional.functional_model_from_keras(
-          keras_model,
-          loss_fn=tf.keras.losses.MeanSquaredError(),
-          input_spec=(
-              tf.TensorSpec(shape=[None, 2]),
-              tf.TensorSpec(shape=[None, 1]),
-          ),
-      )
-      client_lr = 0.05
-    else:
-
-      def build_variable_model():
-        keras_model = (
-            model_examples.build_linear_regression_keras_functional_model()
-        )
-        return keras_utils.from_keras_model(
-            keras_model,
-            loss=tf.keras.losses.MeanSquaredError(),
-            input_spec=collections.OrderedDict(
-                x=tf.TensorSpec(shape=[None, 2]),
-                y=tf.TensorSpec(shape=[None, 1]),
-            ),
-        )
-
-      model_fn = build_variable_model
-      client_lr = 0.1
+  def test_get_set_model_weights_keras_model(self):
+    keras_model = (
+        model_examples.build_linear_regression_keras_functional_model()
+    )
+    model = functional.functional_model_from_keras(
+        keras_model,
+        loss_fn=keras.losses.MeanSquaredError(),
+        input_spec=(
+            tf.TensorSpec(shape=[None, 2]),
+            tf.TensorSpec(shape=[None, 1]),
+        ),
+    )
 
     fedavg = composers.build_basic_fedavg_process(
-        model_fn=model_fn, client_learning_rate=client_lr
+        model_fn=model, client_learning_rate=0.05
     )
     state = fedavg.initialize()
     # Create a local model and perform some pretraining.
@@ -445,7 +384,7 @@ class VanillaFedAvgTest(tf.test.TestCase, parameterized.TestCase):
         model_examples.build_linear_regression_keras_functional_model()
     )
     keras_model.compile(optimizer='adam', loss='mse')
-    keras_model.fit(self._test_data(use_functional_model=True))
+    keras_model.fit(self._test_data())
     pretrained_weights = model_weights_lib.ModelWeights.from_model(keras_model)
     # Assert the initial state weights are not the same as the pretrained model.
     initial_weights = fedavg.get_model_weights(state)
@@ -459,9 +398,7 @@ class VanillaFedAvgTest(tf.test.TestCase, parameterized.TestCase):
         tf.nest.flatten(fedavg.get_model_weights(state)),
     )
     # Run some FedAvg.
-    client_data = [
-        self._test_data(use_functional_model=use_functional_model)
-    ] * 3
+    client_data = [self._test_data()] * 3
     for _ in range(3):
       fedavg_result = fedavg.next(state, client_data)
       state = fedavg_result.state
@@ -474,46 +411,27 @@ class VanillaFedAvgTest(tf.test.TestCase, parameterized.TestCase):
     # an error.
     fedavg.get_model_weights(state).assign_weights_to(keras_model)
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_get_hparams_returns_expected_result(self, use_functional_model):
+  def test_get_hparams_returns_expected_result(self):
+    model = test_models.build_functional_linear_regression()
     client_learning_rate = 0.1
     server_learning_rate = 1.0
-    if use_functional_model:
-      model = test_models.build_functional_linear_regression()
-      fedavg = composers.build_basic_fedavg_process(
-          model_fn=model,
-          client_learning_rate=client_learning_rate,
-          server_learning_rate=server_learning_rate,
-      )
-      client_work_process = (
-          model_delta_client_work.build_functional_model_delta_client_work(
-              model=model,
-              optimizer=sgdm.build_sgdm(client_learning_rate),
-              client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-          )
-      )
-    else:
-      model_fn = model_examples.LinearRegression
-      fedavg = composers.build_basic_fedavg_process(
-          model_fn=model_fn,
-          client_learning_rate=client_learning_rate,
-          server_learning_rate=server_learning_rate,
-      )
-      client_work_process = (
-          model_delta_client_work.build_model_delta_client_work(
-              model_fn=model_fn,
-              optimizer=sgdm.build_sgdm(client_learning_rate),
-              client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-          )
-      )
+    fedavg = composers.build_basic_fedavg_process(
+        model_fn=model,
+        client_learning_rate=client_learning_rate,
+        server_learning_rate=server_learning_rate,
+    )
     state = fedavg.initialize()
 
     hparams = fedavg.get_hparams(state)
 
     self.assertIsInstance(hparams, collections.OrderedDict)
+    client_work_process = (
+        model_delta_client_work.build_functional_model_delta_client_work(
+            model=model,
+            optimizer=sgdm.build_sgdm(client_learning_rate),
+            client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
+        )
+    )
     client_work_hparams = client_work_process.get_hparams(state.client_work)
     model_weights_type = fedavg.get_model_weights.type_signature.result
     finalizer_process = (
@@ -527,41 +445,22 @@ class VanillaFedAvgTest(tf.test.TestCase, parameterized.TestCase):
     )
     self.assertDictEqual(hparams, expected_hparams)
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_set_hparams_returns_expected_result(self, use_functional_model):
+  def test_set_hparams_returns_expected_result(self):
+    model = test_models.build_functional_linear_regression()
     client_learning_rate = 0.1
     server_learning_rate = 1.0
-    if use_functional_model:
-      model = test_models.build_functional_linear_regression()
-      fedavg = composers.build_basic_fedavg_process(
-          model_fn=model,
-          client_learning_rate=client_learning_rate,
-          server_learning_rate=server_learning_rate,
-      )
-      client_work_process = (
-          model_delta_client_work.build_functional_model_delta_client_work(
-              model=model,
-              optimizer=sgdm.build_sgdm(learning_rate=0.5),
-              client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-          )
-      )
-    else:
-      model_fn = model_examples.LinearRegression
-      fedavg = composers.build_basic_fedavg_process(
-          model_fn=model_fn,
-          client_learning_rate=client_learning_rate,
-          server_learning_rate=server_learning_rate,
-      )
-      client_work_process = (
-          model_delta_client_work.build_model_delta_client_work(
-              model_fn=model_fn,
-              optimizer=sgdm.build_sgdm(learning_rate=0.5),
-              client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
-          )
-      )
+    fedavg = composers.build_basic_fedavg_process(
+        model_fn=model,
+        client_learning_rate=client_learning_rate,
+        server_learning_rate=server_learning_rate,
+    )
+    client_work_process = (
+        model_delta_client_work.build_functional_model_delta_client_work(
+            model=model,
+            optimizer=sgdm.build_sgdm(learning_rate=0.5),
+            client_weighting=client_weight_lib.ClientWeighting.NUM_EXAMPLES,
+        )
+    )
     client_work_hparams = client_work_process.get_hparams(
         client_work_process.initialize()
     )
@@ -608,10 +507,11 @@ class VanillaFedAvgTest(tf.test.TestCase, parameterized.TestCase):
     self.assertEqual(updated_state.aggregator, expected_state.aggregator)
     self.assertEqual(updated_state.finalizer, expected_state.finalizer)
 
-  def test_created_model_raises(self):
+  def test_non_functional_model_raises(self):
     with self.assertRaises(TypeError):
       composers.build_basic_fedavg_process(
-          model_examples.LinearRegression(), 0.1  # pyrefly: ignore[bad-argument-type]
+          test_models.build_functional_linear_regression,  # pyrefly: ignore[bad-argument-type]
+          0.1,
       )
 
   @parameterized.named_parameters(
@@ -620,7 +520,8 @@ class VanillaFedAvgTest(tf.test.TestCase, parameterized.TestCase):
   def test_wrong_client_learning_rate_raises(self, bad_client_lr):
     with self.assertRaises(TypeError):
       composers.build_basic_fedavg_process(
-          model_examples.LinearRegression(), bad_client_lr  # pyrefly: ignore[bad-argument-type]
+          test_models.build_functional_linear_regression(),
+          bad_client_lr,  # pyrefly: ignore[bad-argument-type]
       )
 
 

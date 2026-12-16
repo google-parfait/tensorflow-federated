@@ -14,7 +14,6 @@
 
 import collections
 from collections.abc import Mapping
-from unittest import mock
 
 from absl.testing import parameterized
 import federated_language
@@ -26,8 +25,6 @@ from tensorflow_federated.python.core.backends.native import cpp_execution_conte
 from tensorflow_federated.python.learning import loop_builder
 from tensorflow_federated.python.learning.algorithms import personalization_eval as p13n_eval
 from tensorflow_federated.python.learning.models import functional
-from tensorflow_federated.python.learning.models import keras_utils
-from tensorflow_federated.python.learning.models import model_examples
 from tensorflow_federated.python.learning.models import model_weights
 from tensorflow_federated.python.learning.models import variable
 from tensorflow_federated.python.learning.optimizers import sgdm
@@ -69,99 +66,6 @@ def _build_functional_linear_regression(
       loss_fn=loss,
       input_spec=input_spec,
   )
-
-
-@tf.function
-def _evaluate_variable_model_fn(model, dataset, batch_size=1):
-  """Evaluates a `tff.learning.models.VariableModel` on the given dataset."""
-  # Reset the local variables so that the returned metrics are computed using
-  # the given data. Similar to the `reset_states` method of `tf.metrics.Metric`.
-  for var in model.local_variables:
-    if var.initial_value is not None:
-      var.assign(var.initial_value)
-    else:
-      var.assign(tf.zeros_like(var))
-
-  def eval_fn(whimsy_state, batch):
-    """Evaluates the model on a batch."""
-    model.forward_pass(batch, training=False)
-    return whimsy_state
-
-  # Evaluate on the dataset.
-  batched_dataset = dataset.batch(batch_size)
-  dataset_reduce_fn(
-      reduce_fn=eval_fn,
-      dataset=batched_dataset,
-      initial_state_fn=lambda: tf.constant(0),
-  )
-
-  # Obtain the metrics.
-  results = collections.OrderedDict()
-  local_outputs = model.report_local_unfinalized_metrics()
-  for name, metric in local_outputs.items():
-    if isinstance(metric, list) and (len(metric) == 2):
-      # Some metrics returned by `report_local_unfinalized_metrics()` can have
-      # two scalars: one represents `sum`, and the other represents `count`.
-      # Ideally, we want to return a single scalar for each metric.
-      results[name] = metric[0] / metric[1]
-    else:
-      results[name] = metric[0] if isinstance(metric, list) else metric
-  return results
-
-
-def _build_variable_model_personalize_fn(
-    optimizer_fn, train_batch_size, test_batch_size
-):
-  """Builds a personalization function for `VariableModel`."""
-  optimizer = optimizer_fn()
-
-  @tf.function
-  def personalize_fn(model, train_data, test_data):
-    def train_fn(num_examples_sum, batch):
-      """Runs gradient descent on a batch."""
-      with tf.GradientTape() as tape:
-        output = model.forward_pass(batch)
-
-      grads = tape.gradient(output.loss, model.trainable_variables)
-      optimizer.apply_gradients(
-          zip(
-              tf.nest.flatten(grads), tf.nest.flatten(model.trainable_variables)
-          )
-      )
-      return num_examples_sum + output.num_examples
-
-    # Train a personalized model.
-    batched_train_data = train_data.batch(train_batch_size)
-    num_examples_sum = dataset_reduce_fn(
-        reduce_fn=train_fn,
-        dataset=batched_train_data,
-        initial_state_fn=lambda: tf.constant(0),
-    )
-
-    results = collections.OrderedDict()
-    results['num_examples'] = num_examples_sum
-    results['test_outputs'] = _evaluate_variable_model_fn(
-        model, test_data, test_batch_size
-    )
-    return results
-
-  return personalize_fn
-
-
-def _create_variable_model_p13n_fn_dict(learning_rate):
-  """Creates a dictionary containing two `VariableModel` strategies."""
-  p13n_fn_dict = collections.OrderedDict()
-
-  opt_fn = lambda: tf.keras.optimizers.SGD(learning_rate=learning_rate)
-  # The two personalization strategies use different training batch sizes.
-  p13n_fn_dict['batch_size_1'] = lambda: _build_variable_model_personalize_fn(
-      opt_fn, 1, 3
-  )
-  p13n_fn_dict['batch_size_2'] = lambda: _build_variable_model_personalize_fn(
-      opt_fn, 2, 3
-  )
-
-  return p13n_fn_dict
 
 
 @tf.function
@@ -319,37 +223,15 @@ def _create_zero_model_weights(model):
   )
 
 
-def _get_linear_regression_and_fns(use_functional_model: bool):
-  """Returns `(model_or_fn, create_p13n_fn_dict, evaluate_fn)`."""
-  if use_functional_model:
-    return (
-        _build_functional_linear_regression(feature_dim=2),
-        _create_p13n_fn_dict,
-        _evaluate_fn,
-    )
-  return (
-      lambda: model_examples.LinearRegression(feature_dim=2),
-      _create_variable_model_p13n_fn_dict,
-      _evaluate_variable_model_fn,
-  )
-
-
 class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
 
   def test_failure_with_invalid_model_fn(self):
     p13n_fn_dict = _create_p13n_fn_dict(learning_rate=1.0)
     with self.assertRaises(TypeError):
-      # `model_fn` should be a `FunctionalModel` or callable.
+      # `model_fn` should be a `FunctionalModel`.
       bad_model_fn = 6
       p13n_eval.build_personalization_eval_computation(
-          bad_model_fn, p13n_fn_dict, _evaluate_fn
-      )
-
-    with self.assertRaises(TypeError):
-      # `model_fn` if callable should return a `VariableModel`.
-      bad_model_fn = lambda: 6
-      p13n_eval.build_personalization_eval_computation(
-          bad_model_fn, p13n_fn_dict, _evaluate_fn
+          bad_model_fn, p13n_fn_dict, _evaluate_fn  # pyrefly: ignore[bad-argument-type]
       )
 
     with self.assertRaises(TypeError):
@@ -358,18 +240,14 @@ class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
           _build_functional_linear_regression, p13n_fn_dict, _evaluate_fn  # pyrefly: ignore[bad-argument-type]
       )
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_failure_with_invalid_p13n_fns(self, use_functional_model):
-    model, _, evaluate_fn = _get_linear_regression_and_fns(use_functional_model)
+  def test_failure_with_invalid_p13n_fns(self):
+    model = _build_functional_linear_regression(feature_dim=2)
 
     with self.assertRaises(TypeError):
       # `personalize_fn_dict` should be a `OrderedDict`.
       bad_p13n_fn_dict = {'a': 6}
       p13n_eval.build_personalization_eval_computation(
-          model, bad_p13n_fn_dict, evaluate_fn
+          model, bad_p13n_fn_dict, _evaluate_fn  # pyrefly: ignore[bad-argument-type]
       )
 
     with self.assertRaises(TypeError):
@@ -377,7 +255,7 @@ class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
       # a `callable`.
       bad_p13n_fn_dict = collections.OrderedDict(a=6)
       p13n_eval.build_personalization_eval_computation(
-          model, bad_p13n_fn_dict, evaluate_fn
+          model, bad_p13n_fn_dict, _evaluate_fn
       )
 
     with self.assertRaises(TypeError):
@@ -385,48 +263,34 @@ class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
       # a `callable` that when called, gives another `callable`.
       bad_p13n_fn_dict = collections.OrderedDict(x=lambda: 2)
       p13n_eval.build_personalization_eval_computation(
-          model, bad_p13n_fn_dict, evaluate_fn
+          model, bad_p13n_fn_dict, _evaluate_fn
       )
 
     with self.assertRaises(ValueError):
       # `personalize_fn_dict` should not use `baseline_metrics` as a key.
       bad_p13n_fn_dict = collections.OrderedDict(baseline_metrics=lambda: 2)
       p13n_eval.build_personalization_eval_computation(
-          model, bad_p13n_fn_dict, evaluate_fn
+          model, bad_p13n_fn_dict, _evaluate_fn
       )
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_failure_with_invalid_baseline_eval_fn(self, use_functional_model):
-    model, create_p13n_fn_dict, _ = _get_linear_regression_and_fns(
-        use_functional_model
-    )
-
-    p13n_fn_dict = create_p13n_fn_dict(learning_rate=1.0)
+  def test_failure_with_invalid_baseline_eval_fn(self):
+    model = _build_functional_linear_regression(feature_dim=2)
+    p13n_fn_dict = _create_p13n_fn_dict(learning_rate=1.0)
 
     with self.assertRaises(TypeError):
       # `baseline_evaluate_fn` should be a callable.
       bad_baseline_evaluate_fn = 6
       p13n_eval.build_personalization_eval_computation(
-          model, p13n_fn_dict, bad_baseline_evaluate_fn
+          model, p13n_fn_dict, bad_baseline_evaluate_fn  # pyrefly: ignore[bad-argument-type]
       )
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_success_with_directly_constructed_model(self, use_functional_model):
-    model, create_p13n_fn_dict, evaluate_fn = _get_linear_regression_and_fns(
-        use_functional_model
-    )
-
+  def test_success_with_directly_constructed_model(self):
+    model = _build_functional_linear_regression(feature_dim=2)
     zero_model_weights = _create_zero_model_weights(model)
-    p13n_fn_dict = create_p13n_fn_dict(learning_rate=1.0)
+    p13n_fn_dict = _create_p13n_fn_dict(learning_rate=1.0)
 
     federated_p13n_eval = p13n_eval.build_personalization_eval_computation(
-        model, p13n_fn_dict, evaluate_fn
+        model, p13n_fn_dict, _evaluate_fn
     )
 
     # Perform p13n eval on two clients: their train data are equivalent, but the
@@ -476,13 +340,9 @@ class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
     self.assertAlmostEqual(bs2_test_outputs['loss'][client_1_idx], 0.0)
     self.assertAlmostEqual(bs2_test_outputs['loss'][client_2_idx], 0.5)
 
-  @parameterized.product(
-      use_functional_model=[False, True],
-      input_spec=[
-          collections.OrderedDict(
-              x=tf.TensorSpec(shape=[None, 2], dtype=tf.float32),
-              y=tf.TensorSpec(shape=[None, 1], dtype=tf.float32),
-          ),
+  @parameterized.named_parameters(
+      (
+          'tff_struct_with_python_type',
           federated_language.StructWithPythonType(
               collections.OrderedDict(
                   x=federated_language.TensorType(
@@ -494,6 +354,16 @@ class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
               ),
               container_type=collections.OrderedDict,
           ),
+      ),
+      (
+          'tensor_specs',
+          collections.OrderedDict(
+              x=tf.TensorSpec(shape=[None, 2], dtype=tf.float32),
+              y=tf.TensorSpec(shape=[None, 1], dtype=tf.float32),
+          ),
+      ),
+      (
+          'tff_struct_type',
           federated_language.StructType(
               collections.OrderedDict(
                   x=federated_language.TensorType(
@@ -504,41 +374,22 @@ class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
                   ),
               )
           ),
-      ],
+      ),
   )
-  def test_success_with_model_constructed_from_keras(
-      self, use_functional_model, input_spec
-  ):
-    if use_functional_model:
-      inputs = keras.Input(shape=(2,))  # feature dim = 2
-      outputs = keras.layers.Dense(1)(inputs)
-      keras_model = keras.Model(inputs=inputs, outputs=outputs)
-      model = functional.functional_model_from_keras(
-          keras_model,
-          input_spec=input_spec,
-          loss_fn=keras.losses.MeanSquaredError(),
-      )
-      p13n_fn_dict = _create_p13n_fn_dict(learning_rate=0.5)
-      evaluate_fn = _evaluate_fn
-    else:
-
-      def model_fn():
-        inputs = tf.keras.Input(shape=(2,))  # feature dim = 2
-        outputs = tf.keras.layers.Dense(1)(inputs)
-        return keras_utils.from_keras_model(
-            tf.keras.Model(inputs=inputs, outputs=outputs),
-            input_spec=input_spec,
-            loss=tf.keras.losses.MeanSquaredError(),
-        )
-
-      model = model_fn
-      p13n_fn_dict = _create_variable_model_p13n_fn_dict(learning_rate=0.5)
-      evaluate_fn = _evaluate_variable_model_fn
-
+  def test_success_with_model_constructed_from_keras(self, input_spec):
+    inputs = keras.Input(shape=(2,))  # feature dim = 2
+    outputs = keras.layers.Dense(1)(inputs)
+    keras_model = keras.Model(inputs=inputs, outputs=outputs)
+    model = functional.functional_model_from_keras(
+        keras_model,
+        input_spec=input_spec,
+        loss_fn=keras.losses.MeanSquaredError(),
+    )
     zero_model_weights = _create_zero_model_weights(model)
+    p13n_fn_dict = _create_p13n_fn_dict(learning_rate=0.5)
 
     federated_p13n_eval = p13n_eval.build_personalization_eval_computation(
-        model, p13n_fn_dict, evaluate_fn
+        model, p13n_fn_dict, _evaluate_fn
     )
 
     # Perform p13n eval on two clients: their train data are equivalent, but the
@@ -576,20 +427,13 @@ class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
     # for Client 1 and 1.0 for Client 2.
     self.assertAlmostEqual(sorted(bs2_test_outputs['loss']), [0.0, 1.0])
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_failure_with_batched_datasets(self, use_functional_model):
-    model, create_p13n_fn_dict, evaluate_fn = _get_linear_regression_and_fns(
-        use_functional_model
-    )
-
+  def test_failure_with_batched_datasets(self):
+    model = _build_functional_linear_regression(feature_dim=2)
     zero_model_weights = _create_zero_model_weights(model)
-    p13n_fn_dict = create_p13n_fn_dict(learning_rate=1.0)
+    p13n_fn_dict = _create_p13n_fn_dict(learning_rate=1.0)
 
     federated_p13n_eval = p13n_eval.build_personalization_eval_computation(
-        model, p13n_fn_dict, evaluate_fn
+        model, p13n_fn_dict, _evaluate_fn
     )
 
     with self.assertRaises(TypeError):
@@ -600,45 +444,31 @@ class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
       )
       federated_p13n_eval(zero_model_weights, [bad_client_input])
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_failure_with_invalid_sample_size(self, use_functional_model):
-    model, create_p13n_fn_dict, evaluate_fn = _get_linear_regression_and_fns(
-        use_functional_model
-    )
-
-    p13n_fn_dict = create_p13n_fn_dict(learning_rate=1.0)
+  def test_failure_with_invalid_sample_size(self):
+    model = _build_functional_linear_regression(feature_dim=2)
+    p13n_fn_dict = _create_p13n_fn_dict(learning_rate=1.0)
 
     with self.assertRaises(TypeError):
       # `max_num_clients` should be an `int`.
       bad_num_clients = 1.0
       p13n_eval.build_personalization_eval_computation(
-          model, p13n_fn_dict, evaluate_fn, max_num_clients=bad_num_clients  # pyrefly: ignore[bad-argument-type]
+          model, p13n_fn_dict, _evaluate_fn, max_num_clients=bad_num_clients  # pyrefly: ignore[bad-argument-type]
       )
 
     with self.assertRaises(ValueError):
       # `max_num_clients` should be a positive `int`.
       bad_num_clients = 0
       p13n_eval.build_personalization_eval_computation(
-          model, p13n_fn_dict, evaluate_fn, max_num_clients=bad_num_clients
+          model, p13n_fn_dict, _evaluate_fn, max_num_clients=bad_num_clients
       )
 
-  @parameterized.named_parameters(
-      ('variable_model', False),
-      ('functional_model', True),
-  )
-  def test_success_with_small_sample_size(self, use_functional_model):
-    model, create_p13n_fn_dict, evaluate_fn = _get_linear_regression_and_fns(
-        use_functional_model
-    )
-
+  def test_success_with_small_sample_size(self):
+    model = _build_functional_linear_regression(feature_dim=2)
     zero_model_weights = _create_zero_model_weights(model)
-    p13n_fn_dict = create_p13n_fn_dict(learning_rate=1.0)
+    p13n_fn_dict = _create_p13n_fn_dict(learning_rate=1.0)
 
     federated_p13n_eval = p13n_eval.build_personalization_eval_computation(
-        model, p13n_fn_dict, evaluate_fn, max_num_clients=1
+        model, p13n_fn_dict, _evaluate_fn, max_num_clients=1
     )
 
     # Perform p13n eval on two clients.
@@ -704,21 +534,6 @@ class PersonalizationEvalTest(tf.test.TestCase, parameterized.TestCase):
         stateful_results['batch_size_1']['test_outputs']['loss'],
         frozen_results['batch_size_1']['test_outputs']['loss'],
     )
-
-  def test_construction_calls_model_fn(self):
-    # Assert that the the process building does not call `model_fn` too many
-    # times. `model_fn` can potentially be expensive (loading weights,
-    # processing, etc).
-    mock_model_fn = mock.Mock(side_effect=model_examples.LinearRegression)
-    p13n_fn_dict = _create_variable_model_p13n_fn_dict(learning_rate=1.0)
-    p13n_eval.build_personalization_eval_computation(
-        mock_model_fn,
-        p13n_fn_dict,
-        _evaluate_variable_model_fn,
-        max_num_clients=1,
-    )
-    # TODO: b/186451541 - reduce the number of calls to model_fn.
-    self.assertEqual(mock_model_fn.call_count, 3)
 
 
 if __name__ == '__main__':

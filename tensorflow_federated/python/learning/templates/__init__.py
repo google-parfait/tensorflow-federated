@@ -25,4 +25,3 @@ from tensorflow_federated.python.learning.templates.finalizers import FinalizerP
 from tensorflow_federated.python.learning.templates.learning_process import LearningProcess
 from tensorflow_federated.python.learning.templates.learning_process import LearningProcessOutput
 from tensorflow_federated.python.learning.templates.model_delta_client_work import build_functional_model_delta_client_work
-from tensorflow_federated.python.learning.templates.model_delta_client_work import build_model_delta_client_work
