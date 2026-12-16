@@ -13,9 +13,7 @@
 # limitations under the License.
 
 import collections
-from collections.abc import Callable
 import functools
-import os
 
 from absl.testing import parameterized
 import federated_language
@@ -27,11 +25,8 @@ from tensorflow_federated.python.core.backends.native import cpp_execution_conte
 from tensorflow_federated.python.core.environments.tensorflow_frontend import tensorflow_computation
 from tensorflow_federated.python.learning.metrics import counters
 from tensorflow_federated.python.learning.models import functional
-from tensorflow_federated.python.learning.models import keras_utils
-from tensorflow_federated.python.learning.models import model_examples
 from tensorflow_federated.python.learning.models import serialization
 from tensorflow_federated.python.learning.models import test_models
-from tensorflow_federated.python.learning.models import variable
 
 # Convenience aliases.
 TensorType = federated_language.TensorType
@@ -149,362 +144,6 @@ class FlattenTest(tf.test.TestCase, parameterized.TestCase):
     )
 
 
-class UnflattenTest(tf.test.TestCase, parameterized.TestCase):
-
-  @parameterized.named_parameters(
-      ('empty_result', (), StructType([]), None, tuple),
-      (
-          'tensor_result',
-          tf.constant(1.0),
-          TensorType(np.float32),
-          None,
-          tf.Tensor,
-      ),
-      (
-          'list_result',
-          [1.0, 2],
-          StructType([TensorType(np.float32), TensorType(np.int32)]),
-          list,
-          list,
-      ),
-      (
-          'tuple_result',
-          (2, 1.0),
-          StructType([TensorType(np.int32), TensorType(np.float32)]),
-          tuple,
-          tuple,
-      ),
-      (
-          'tuple_result_no_hint',
-          (2, 1.0),
-          StructType([TensorType(np.int32), TensorType(np.float32)]),
-          None,
-          tuple,
-      ),
-      (
-          'odict_result',
-          collections.OrderedDict(a='abc', b=0),
-          StructType([('a', TensorType(np.str_)), ('b', TensorType(np.int32))]),
-          collections.OrderedDict,
-          collections.OrderedDict,
-      ),
-      (
-          'odict_result_no_hint',
-          collections.OrderedDict(a='abc', b=0),
-          StructType([('a', TensorType(np.str_)), ('b', TensorType(np.int32))]),
-          None,
-          collections.OrderedDict,
-      ),
-      (
-          'nested_result',
-          collections.OrderedDict(a='abc', b=(0, 2)),
-          StructType([
-              ('a', TensorType(np.str_)),
-              (
-                  'b',
-                  StructType([TensorType(np.int32), TensorType(np.int32)]),
-              ),
-          ]),
-          collections.OrderedDict,
-          collections.OrderedDict,
-      ),
-      (
-          'nested_result_no_hint',
-          collections.OrderedDict(a='abc', b=(0, 2)),
-          StructType([
-              ('a', TensorType(np.str_)),
-              (
-                  'b',
-                  StructType([TensorType(np.int32), TensorType(np.int32)]),
-              ),
-          ]),
-          None,
-          collections.OrderedDict,
-      ),
-  )
-  def test_unflatten_tf_function(
-      self,
-      result,
-      result_type_spec,
-      python_container_hint,
-      expected_python_container,
-  ):
-    type_spec_var = tf.Variable(
-        result_type_spec.to_proto().SerializeToString(deterministic=True)
-    )
-
-    @tf.function
-    def fn():
-      return tf.nest.flatten(result)
-
-    packed_fn = serialization._unflatten_fn(
-        fn, type_spec_var, python_container_hint
-    )
-    actual_output = packed_fn()
-    tf.nest.map_structure(self.assertEqual, actual_output, result)
-    self.assertIsInstance(actual_output, expected_python_container)
-
-
-def _test_model_fn(
-    keras_model_fn, loss_fn, test_input_spec
-) -> Callable[[], variable.VariableModel]:
-  """Builds a `model_fn` for testing."""
-
-  def model_fn() -> variable.VariableModel:
-    return keras_utils.from_keras_model(
-        keras_model_fn(), input_spec=test_input_spec, loss=loss_fn()
-    )
-
-  return model_fn
-
-
-class _TestModel(variable.VariableModel):
-  """Test model that returns different signatures based on `training`."""
-
-  def __init__(self, has_reset_metrics_implemented=False):
-    input_tensor = tf.keras.layers.Input(shape=(3,))
-    logits = tf.keras.layers.Dense(
-        5,
-    )(input_tensor)
-    predictions = tf.keras.layers.Softmax()(logits)
-    self._model = tf.keras.Model(
-        inputs=[input_tensor], outputs=[logits, predictions]
-    )
-    self._has_reset_metrics_implemented = has_reset_metrics_implemented
-
-  @tf.function
-  def predict_on_batch(self, x, training=True):
-    if training:
-      # Logits returned for training.
-      return self._model(x)[0]
-    else:
-      # Predicted classes returned for inference.
-      return tf.argmax(self._model(x)[1], axis=1)
-
-  @tf.function
-  def forward_pass(self, batch_input, training=True):
-    if training:
-      loss_fn = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
-      logits = self.predict_on_batch(batch_input['x'], training=True)
-      loss = loss_fn(y_true=batch_input['y'], y_pred=logits)
-      num_examples = tf.shape(logits)[0]
-      return variable.BatchOutput(
-          loss=loss, predictions=(), num_examples=num_examples
-      )
-    else:
-      predictions = self.predict_on_batch(batch_input['x'], training=False)
-      return variable.BatchOutput(
-          loss=(), predictions=predictions, num_examples=()
-      )
-
-  @property
-  def trainable_variables(self):
-    return self._model.trainable_variables
-
-  @property
-  def non_trainable_variables(self):
-    return self._model.non_trainable_variables
-
-  @property
-  def local_variables(self):
-    return []
-
-  @property
-  def input_spec(self):
-    return collections.OrderedDict(
-        x=tf.TensorSpec(shape=(None, 3), dtype=tf.float32),
-        y=tf.TensorSpec(shape=(None, 1), dtype=tf.int32),
-    )
-
-  @tf.function
-  def report_local_unfinalized_metrics(self):
-    return collections.OrderedDict()
-
-  def metric_finalizers(self):
-    return collections.OrderedDict()
-
-  @tf.function
-  def reset_metrics(self):
-    """Resets metrics variables to initial value."""
-    if self._has_reset_metrics_implemented:
-      for var in self.local_variables:
-        var.assign(tf.zeros_like(var))
-    else:
-      raise NotImplementedError(
-          "The `reset_metrics` method isn't implemented for your custom"
-          ' `tff.learning.models.VariableModel`. Please implement it before'
-          ' using this method. You can leave this method unimplemented if you'
-          " won't use this method."
-      )
-
-
-_TEST_MODEL_FNS = [
-    ('linear_regression', model_examples.LinearRegression),
-    (
-        'inference_training_diff_has_reset_metrics_implemented',
-        lambda: _TestModel(has_reset_metrics_implemented=True),
-    ),
-    (
-        'inference_training_diff_has_reset_metrics_unimplemented',
-        lambda: _TestModel(has_reset_metrics_implemented=False),
-    ),
-    (
-        'keras_linear_regression_tuple_input',
-        _test_model_fn(
-            model_examples.build_linear_regression_keras_sequential_model,
-            tf.keras.losses.MeanSquaredError,
-            (
-                tf.TensorSpec(shape=[None, 2], dtype=tf.float32),
-                tf.TensorSpec(shape=[None, 1], dtype=tf.float32),
-            ),
-        ),
-    ),
-    (
-        'keras_multiple_input',
-        _test_model_fn(
-            model_examples.build_multiple_inputs_keras_model,
-            tf.keras.losses.MeanSquaredError,
-            collections.OrderedDict(
-                x=collections.OrderedDict(
-                    a=tf.TensorSpec(shape=[None, 1], dtype=tf.float32),
-                    b=tf.TensorSpec(shape=[1, 1], dtype=tf.float32),
-                ),
-                y=tf.TensorSpec(shape=[None, 1], dtype=tf.float32),
-            ),
-        ),
-    ),
-]
-
-
-class SerializationTest(tf.test.TestCase, parameterized.TestCase):
-
-  @parameterized.named_parameters(_TEST_MODEL_FNS)
-  def test_round_trip(self, model_fn):
-    model = model_fn()
-    test_dir = os.path.join(self.get_temp_dir(), 'roundtrip_test')
-    try:
-      # Clear the any previous output.
-      tf.io.gfile.rmtree(test_dir)
-    except tf.errors.OpError:
-      pass
-    serialization.save(model, test_dir)
-    loaded_model = serialization.load(test_dir)
-    self.assertIsInstance(loaded_model, variable.VariableModel)
-    self.assertEqual(model.input_spec, loaded_model.input_spec)
-    # Assert we can save the loaded_model again.
-    serialization.save(loaded_model, test_dir)
-
-    # Build an arbitrary batch for testing functions call.s
-    def build_ones(t):
-      return np.ones(
-          shape=[dim if dim else 1 for dim in t.shape],
-          dtype=t.dtype.as_numpy_dtype,
-      )
-
-    test_batch = tf.nest.map_structure(build_ones, loaded_model.input_spec)
-    if isinstance(test_batch, dict):
-      predict_input = test_batch['x']
-    else:
-      predict_input = test_batch[0]
-
-    # Assert that the models produce the same results.
-    for training in [True, False]:
-      self.assertAllClose(
-          model.predict_on_batch(predict_input, training),
-          loaded_model.predict_on_batch(predict_input, training),
-      )
-      model_result = model.forward_pass(test_batch, training)
-      loaded_model_result = loaded_model.forward_pass(test_batch, training)
-      self.assertAllClose(model_result, loaded_model_result)
-
-    # Assert that the models produce the same finalized metrics.
-    # Creating a TFF computation is needed because the `tf.function`-decorated
-    # `metric_finalizers` will create `tf.Variable`s on the non-first call (and
-    # hence, will throw an error if it is directly invoked).
-    @tensorflow_computation.tf_computation
-    def finalizer_computation(unfinalized_metrics):
-      finalized_metrics = collections.OrderedDict()
-      for metric_name, finalizer in model.metric_finalizers().items():
-        finalized_metrics[metric_name] = finalizer(
-            unfinalized_metrics[metric_name]
-        )
-      return finalized_metrics
-
-    unfinalized_metrics = model.report_local_unfinalized_metrics()
-    finalized_metrics = finalizer_computation(unfinalized_metrics)
-
-    loaded_model_unfinalized_metrics = (
-        loaded_model.report_local_unfinalized_metrics()
-    )
-    loaded_model_finalized_metrics = collections.OrderedDict()
-    for metric_name, finalizer in loaded_model.metric_finalizers().items():
-      loaded_model_finalized_metrics[metric_name] = finalizer(
-          loaded_model_unfinalized_metrics[metric_name]
-      )
-    self.assertEqual(unfinalized_metrics, loaded_model_unfinalized_metrics)
-    self.assertEqual(finalized_metrics, loaded_model_finalized_metrics)
-
-    # Assert that the loaded model has the same `reset_metrics` method.
-    # If this method does not raise an NotImplementedError, assert that it works
-    # the same in the loaded model; otherwise, assert that it raises a
-    # `NotImplementedError` in the loaded model.
-    try:
-      model.reset_metrics()
-      loaded_model_should_raise = False
-    except NotImplementedError:
-      loaded_model_should_raise = True
-
-    if loaded_model_should_raise:
-      with self.assertRaises(NotImplementedError):
-        loaded_model.reset_metrics()
-    else:
-      loaded_model.reset_metrics()
-      self.assertEqual(model.local_variables, loaded_model.local_variables)
-      self.assertEqual(
-          model.report_local_unfinalized_metrics(),
-          loaded_model.report_local_unfinalized_metrics(),
-      )
-
-  @parameterized.named_parameters(_TEST_MODEL_FNS)
-  def test_saved_model_to_tflite(self, model_fn):
-    model = model_fn()
-    test_dir = os.path.join(self.get_temp_dir(), 'tflite_test')
-    try:
-      # Clear the any previous output.
-      tf.io.gfile.rmtree(test_dir)
-    except tf.errors.OpError:
-      pass
-    serialization.save(model, test_dir)
-    tflite_flatbuffer = tf.lite.TFLiteConverter.from_saved_model(
-        test_dir,
-        signature_keys=[tf.saved_model.DEFAULT_SERVING_SIGNATURE_DEF_KEY],
-    ).convert()
-    self.assertNotEmpty(tflite_flatbuffer)
-
-  @parameterized.named_parameters(_TEST_MODEL_FNS)
-  def test_saved_model_to_tflite_with_input_type(
-      self, model_fn: Callable[[], variable.VariableModel]
-  ):
-    model = model_fn()
-    test_dir = os.path.join(self.get_temp_dir(), 'tflite_test')
-    try:
-      # Clear the any previous output.
-      tf.io.gfile.rmtree(test_dir)
-    except tf.errors.OpError:
-      pass
-
-    # Get input type for test models.
-    input_key = 0 if isinstance(model.input_spec, tuple) else 'x'
-    input_type = model.input_spec[input_key]
-
-    serialization.save(model, test_dir, input_type=input_type)
-    tflite_flatbuffer = tf.lite.TFLiteConverter.from_saved_model(
-        test_dir,
-        signature_keys=[tf.saved_model.DEFAULT_SERVING_SIGNATURE_DEF_KEY],
-    ).convert()
-    self.assertNotEmpty(tflite_flatbuffer)
-
-
 def preprocess(ds):
   def generate_example(i, t):
     del t  # Unused.
@@ -577,24 +216,6 @@ class FunctionalModelTest(tf.test.TestCase, parameterized.TestCase):
         _predict_on_batch(dataset, functional_model.initial_weights),
         [[0.0]] * 5,
     )
-
-  @parameterized.named_parameters(
-      ('tf_function', create_test_functional_model),
-      ('keras_model', create_test_keras_functional_model),
-  )
-  def test_construct_tff_model_from_functional_predict_on_batch(self, model_fn):
-    dataset = get_dataset()
-    functional_model = model_fn(input_spec=dataset.element_spec)
-
-    # The wrapped keras model can only be used inside a
-    # `tensorflow_computation.tf_computation`.
-    @tensorflow_computation.tf_computation
-    def _predict_on_batch(dataset):
-      tff_model = functional.model_from_functional(functional_model)
-      example_batch = get_example_batch(dataset)
-      return tff_model.predict_on_batch(example_batch[0])
-
-    self.assertAllClose(_predict_on_batch(dataset), [[0.0]] * 5)
 
   @parameterized.named_parameters(
       ('tf_function', create_test_functional_model),
@@ -692,7 +313,7 @@ class FunctionalModelTest(tf.test.TestCase, parameterized.TestCase):
     updated_state = loaded_model.update_metrics_state(
         initial_state,
         example_batch[1],
-        variable.BatchOutput(
+        functional.BatchOutput(
             loss=expected_loss,
             predictions=tf.convert_to_tensor([[0.0]] * 5),
             num_examples=tf.constant(5),
@@ -739,7 +360,7 @@ class FunctionalModelTest(tf.test.TestCase, parameterized.TestCase):
     updated_state = loaded_model.update_metrics_state(
         initial_state,
         example_batch[1],
-        variable.BatchOutput(
+        functional.BatchOutput(
             loss=expected_loss,
             predictions=tf.convert_to_tensor([[0.0]] * 5),
             num_examples=tf.constant(5),
@@ -766,55 +387,6 @@ class FunctionalModelTest(tf.test.TestCase, parameterized.TestCase):
     loaded_model = serialization.load_functional_model(path)
     model_weights2 = loaded_model.initial_weights
     self.assertAllClose(model_weights1, model_weights2)
-
-  @parameterized.named_parameters(
-      ('tf_function', create_test_functional_model),
-      ('keras_model', create_test_keras_functional_model),
-  )
-  def test_convert_loaded_model_to_tff_model_within_tf_computation(
-      self, model_fn
-  ):
-    dataset = get_dataset()
-    functional_model = model_fn(input_spec=dataset.element_spec)
-    path = self.get_temp_dir()
-    serialization.save_functional_model(functional_model, path)
-    loaded_model = serialization.load_functional_model(path)
-
-    # The wrapped keras model can only be used inside a
-    # `tff.tensorflow.computation`.
-    @tensorflow_computation.tf_computation
-    def _predict_on_batch(dataset):
-      tff_model = functional.model_from_functional(loaded_model)
-      example_batch = get_example_batch(dataset)
-      return tff_model.predict_on_batch(example_batch[0])
-
-    self.assertAllClose(_predict_on_batch(dataset), [[0.0]] * 5)
-
-  @parameterized.named_parameters(
-      ('tf_function', create_test_functional_model),
-      ('keras_model', create_test_keras_functional_model),
-  )
-  def test_save_load_convert_to_tff_model(self, model_fn):
-    dataset = get_dataset()
-    functional_model = model_fn(input_spec=dataset.element_spec)
-    path = self.get_temp_dir()
-    serialization.save_functional_model(functional_model, path)
-    loaded_model = serialization.load_functional_model(path)
-    tff_model = functional.model_from_functional(loaded_model)
-    example_batch = next(iter(dataset))
-    for training in [True, False]:
-      self.assertAllClose(
-          tff_model.predict_on_batch(x=example_batch[0], training=training),
-          [[0.0]] * 5,
-      )
-    for training in [True, False]:
-      tf.nest.map_structure(
-          lambda x, y: self.assertAllClose(x, y, atol=1e-2, rtol=1e-2),
-          tff_model.forward_pass(batch_input=example_batch, training=training),
-          variable.BatchOutput(
-              loss=74.250, predictions=np.zeros(shape=[5, 1]), num_examples=5
-          ),
-      )
 
   def test_save_and_load_functional_model_without_custom_forward_pass(self):
     dataset = get_dataset()

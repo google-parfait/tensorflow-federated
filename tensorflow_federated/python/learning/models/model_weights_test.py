@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import collections
-
 from absl.testing import absltest
 from absl.testing import parameterized
 import federated_language
@@ -25,59 +23,6 @@ from tensorflow_federated.python.common_libs import structure
 from tensorflow_federated.python.learning.models import functional
 from tensorflow_federated.python.learning.models import model_weights
 from tensorflow_federated.python.learning.models import test_models
-from tensorflow_federated.python.learning.models import variable
-
-
-class TestModel(variable.VariableModel):
-  """A very simple test model for testing type signatures."""
-
-  def __init__(self):
-    self.w = tf.Variable([0.0, 0.0, 0.0], name='w')
-    self.b = tf.Variable([0.0], name='b')
-    self.c = tf.Variable(0, name='c')
-    self.num_examples = tf.Variable(0, name='num_examples', trainable=False)
-
-  @property
-  def trainable_variables(self):
-    return [self.w, self.b]
-
-  @property
-  def non_trainable_variables(self):
-    return [self.c]
-
-  @property
-  def local_variables(self):
-    return [self.num_examples]
-
-  @property
-  def input_spec(self):
-    return federated_language.StructType((
-        federated_language.TensorSpec(tf.float32, [3]),
-        federated_language.TensorSpec(tf.float32, [1]),
-    ))
-
-  def predict_on_batch(self, batch_input, training=True):
-    del training  # Unused.
-    del batch_input  # Unused.
-    return 1.0
-
-  def forward_pass(self, batch_input, training=True):
-    return variable.BatchOutput(
-        loss=0.0, predictions=self.predict_on_batch, num_examples=0
-    )
-
-  @tf.function
-  def report_local_unfinalized_metrics(self):
-    return collections.OrderedDict(num_examples=self.num_examples.read_value())
-
-  def metric_finalizers(self):
-    return collections.OrderedDict(num_examples=tf.function(func=lambda x: x))
-
-  @tf.function
-  def reset_metrics(self):
-    """Resets metrics variables to initial value."""
-    for var in self.local_variables:
-      var.assign(tf.zeros_like(var))
 
 
 class WeightsTypeFromModelTest(absltest.TestCase):
@@ -87,67 +32,6 @@ class WeightsTypeFromModelTest(absltest.TestCase):
       model_weights.weights_type_from_model(0)
     with self.assertRaises(TypeError):
       model_weights.weights_type_from_model(lambda: 0)
-
-  def test_returns_model_weights_for_model(self):
-    model = TestModel()
-    weights_type = model_weights.weights_type_from_model(model)
-    self.assertEqual(
-        federated_language.StructWithPythonType(
-            [
-                (
-                    'trainable',
-                    federated_language.StructWithPythonType(
-                        [
-                            federated_language.TensorType(np.float32, [3]),
-                            federated_language.TensorType(np.float32, [1]),
-                        ],
-                        list,
-                    ),
-                ),
-                (
-                    'non_trainable',
-                    federated_language.StructWithPythonType(
-                        [
-                            federated_language.TensorType(np.int32),
-                        ],
-                        list,
-                    ),
-                ),
-            ],
-            model_weights.ModelWeights,
-        ),
-        weights_type,
-    )
-
-  def test_returns_model_weights_for_model_callable(self):
-    weights_type = model_weights.weights_type_from_model(TestModel)
-    self.assertEqual(
-        federated_language.StructWithPythonType(
-            [
-                (
-                    'trainable',
-                    federated_language.StructWithPythonType(
-                        [
-                            federated_language.TensorType(np.float32, [3]),
-                            federated_language.TensorType(np.float32, [1]),
-                        ],
-                        list,
-                    ),
-                ),
-                (
-                    'non_trainable',
-                    federated_language.StructWithPythonType(
-                        [
-                            federated_language.TensorType(np.int32),
-                        ],
-                        list,
-                    ),
-                ),
-            ],
-            model_weights.ModelWeights,
-        ),
-        weights_type,
-    )
 
   def test_returns_model_weights_for_functional_model(self):
     model = test_models.build_functional_linear_regression(feature_dim=3)
@@ -268,18 +152,6 @@ class FromModelTest(parameterized.TestCase, tf.test.TestCase):
         ),
     )
 
-  def test_weights_to_variable_model(self):
-    model = TestModel()
-    weights = model_weights.ModelWeights.from_model(model)
-    self.assertIsInstance(weights, model_weights.ModelWeights)
-    self.assertAllClose(
-        weights,
-        model_weights.ModelWeights(
-            trainable=[tf.zeros([3]), tf.zeros([1])],
-            non_trainable=[tf.zeros([], dtype=tf.int32)],
-        ),
-    )
-
 
 class AssignWeightsToTest(parameterized.TestCase, tf.test.TestCase):
 
@@ -296,19 +168,6 @@ class AssignWeightsToTest(parameterized.TestCase, tf.test.TestCase):
         trainable=(tf.ones([5, 1]),), non_trainable=()
     ).assign_weights_to(keras_model)
     self.assertAllEqual(keras_model.trainable_weights, [tf.ones([5, 1])])
-
-  def test_weights_to_variable_model(self):
-    model = TestModel()
-    self.assertAllClose(
-        model.trainable_variables, [tf.zeros([3]), tf.zeros([1])]
-    )
-    # Note: the arguments must be `list` type sequences, matching the
-    # VariableModel types, otherwise an exception will be raised.
-    model_weights.ModelWeights(
-        trainable=[tf.ones([3]), tf.ones([1])],
-        non_trainable=[tf.ones([], dtype=tf.int32)],
-    ).assign_weights_to(model)
-    self.assertAllClose(model.trainable_variables, [tf.ones([3]), tf.ones([1])])
 
   def test_weights_to_keras_3_model_with_dropout_and_non_trainable_weights(
       self,

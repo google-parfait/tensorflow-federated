@@ -31,9 +31,8 @@ Currently, `tff.learning` provides a few types of functionality.
     aggregators, such as `tff.learning.robust_aggregator`.
 
 The library also contains classes of models that are used for the purposes of
-model training. See `tff.learning.models.VariableModel` for the overall base
-class, and
-`tff.learning.models` for related model classes.
+model training. See `tff.learning.models.FunctionalModel` for the overall model
+abstraction, and `tff.learning.models` for related model utilities.
 """
 
 from tensorflow_federated.python.learning import algorithms

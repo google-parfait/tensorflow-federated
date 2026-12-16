@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Module for creating functional implementations of a `VariableModel`.
+"""Module for creating functional models.
 
 This version of the model parameterizes its `predict_on_batch` method by model
 weights, rather than storing them in the model. This allows for greater
@@ -19,10 +19,6 @@ flexibility in model portability. In addition, the `loss` function is added and
 decoupled from the `forward_pass` method. This improves non-supervised
 techniques and integration with Jax ML frameworks. The `forward_pass` method is
 removed from the `FunctionalModel` interface.
-
-To use with `tff.learning.algorithms` and other APIs that construct learning
-processes expecting stateful models, wrap the functional model with
-`tff.learning.models.model_from_functional`.
 """
 
 import collections
@@ -38,10 +34,8 @@ import typing_extensions
 
 from tensorflow_federated.python.common_libs import py_typecheck
 from tensorflow_federated.python.core.environments.tensorflow_frontend import variable_utils
-from tensorflow_federated.python.learning.metrics import keras_finalizer
 from tensorflow_federated.python.learning.metrics import keras_utils
 from tensorflow_federated.python.learning.metrics import types
-from tensorflow_federated.python.learning.models import variable
 
 
 Weight = Union[np.ndarray, int, float]
@@ -53,6 +47,23 @@ UpdateMetricsStateFn = Callable[
 ]
 FinalizeMetricsFn = Callable[[types.MetricsState], Any]
 GenericMetricsState = TypeVar('GenericMetricsState', bound=types.MetricsState)
+
+BatchOutput = collections.namedtuple(
+    'BatchOutput',
+    ['loss', 'predictions', 'num_examples'],
+    defaults=[None, None, None],
+)
+BatchOutput.__doc__ = """A structure that holds the output of a model on a batch.
+
+  Note: All fields are optional (may be None).
+
+  Attributes:
+    loss: The scalar mean loss on the examples in the batch. If the model has
+      multiple losses, it is the sum of all the individual losses.
+    predictions: Tensor of predictions on the examples. The first dimension must
+      be the same size (the size of the batch).
+    num_examples: Number of examples seen in the batch.
+  """
 
 
 class CallableNotTensorFlowFunctionError(TypeError):
@@ -72,7 +83,7 @@ def empty_metrics_state() -> types.MetricsState:
 def noop_update_metrics(
     state: types.MetricsState,
     labels: Any,
-    batch_output: variable.BatchOutput,
+    batch_output: BatchOutput,
     sample_weight: Optional[Any] = None,
 ) -> types.MetricsState:
   del state  # Unused.
@@ -267,7 +278,7 @@ class FunctionalModel:
       self,
       state: GenericMetricsState,
       labels: Any,
-      batch_output: variable.BatchOutput,
+      batch_output: BatchOutput,
       sample_weight: Optional[Any] = None,
   ) -> GenericMetricsState:
     return self._update_metrics_state(  # pyrefly: ignore[bad-return]
@@ -283,171 +294,6 @@ class FunctionalModel:
   @property
   def input_spec(self):
     return self._input_spec
-
-
-class _ModelFromFunctional(variable.VariableModel):
-  """A `VariableModel` wrapping a `FunctionalModel`."""
-
-  def __init__(
-      self,
-      functional_model: FunctionalModel,
-      metric_builders: Sequence[Callable[[], tf.keras.metrics.Metric]] = (),
-  ):
-    self._functional_model = functional_model
-    # Construct `tf.Variable` to optimize during the learning process.
-    trainable, non_trainable = functional_model.initial_weights
-    self._trainable_variables = tuple(tf.Variable(x) for x in trainable)
-    self._non_trainable_variables = tuple(
-        tf.Variable(x, trainable=False) for x in non_trainable
-    )
-    self._model_weights = (
-        self._trainable_variables,
-        self._non_trainable_variables,
-    )
-    self._num_examples = tf.Variable(0, trainable=False)
-    self._loss_sum = tf.Variable(0.0, trainable=False)
-    if not metric_builders:
-      self._metric_builders = []
-      self._metrics = []
-    else:
-      self._metric_builders = metric_builders
-      self._metrics = [constructor() for constructor in metric_builders]
-      # Raise an error if there are duplicate metric names
-      metric_names = [metric.name for metric in self._metrics]
-      duplicates = set(
-          name for name in metric_names if metric_names.count(name) > 1
-      )
-      if duplicates:
-        raise ValueError(
-            f'{duplicates} appeared in the metric names more than once, '
-            'each metric should have a unique name.'
-        )
-
-  @property
-  def trainable_variables(self) -> tuple[tf.Variable, ...]:
-    return self._trainable_variables
-
-  @property
-  def non_trainable_variables(self) -> tuple[tf.Variable, ...]:
-    return self._non_trainable_variables
-
-  @property
-  def local_variables(self) -> tuple[tf.Variable, ...]:
-    metrics_variables = [self._loss_sum, self._num_examples]
-    for metric in self._metrics:
-      metrics_variables.extend(
-          keras_utils.unwrap_keras_variable(v) for v in metric.variables
-      )
-    return tuple(metrics_variables)
-
-  @property
-  def input_spec(self):
-    return self._functional_model.input_spec
-
-  @tf.function
-  def forward_pass(self, batch_input, training=True):
-    if isinstance(batch_input, Mapping):
-      x = batch_input['x']
-      y = batch_input['y']
-    else:
-      x, y = batch_input
-    batch_output, updated_non_trainable = (
-        self._functional_model.forward_pass_on_batch(
-            model_weights=tf.nest.map_structure(
-                tf.identity, self._model_weights
-            ),
-            x=x,
-            training=training,
-        )
-    )
-    if self._functional_model.has_custom_forward_pass:
-      for var, new_val in zip(
-          self._non_trainable_variables,
-          updated_non_trainable,
-          strict=True,
-      ):
-        var.assign(new_val)
-    batch_loss = self._functional_model.loss(output=batch_output, label=y)
-    predictions = tf.nest.flatten(batch_output)[0]
-    batch_num_examples = tf.shape(predictions)[0]
-    self._num_examples.assign_add(batch_num_examples)
-    self._loss_sum.assign_add(
-        batch_loss * tf.cast(batch_num_examples, tf.float32)
-    )
-    for metric in self._metrics:
-      metric.update_state(y_true=y, y_pred=batch_output)
-    forward_pass_output = variable.BatchOutput(
-        loss=batch_loss,
-        predictions=batch_output,
-        num_examples=batch_num_examples,
-    )
-    return forward_pass_output
-
-  @tf.function
-  def predict_on_batch(self, x, training=True):
-    return self._functional_model.predict_on_batch(
-        model_weights=tf.nest.map_structure(tf.identity, self._model_weights),
-        x=x,
-        training=training,
-    )
-
-  @tf.function
-  def report_local_unfinalized_metrics(
-      self,
-  ) -> collections.OrderedDict[str, list[tf.Tensor]]:
-    outputs = collections.OrderedDict(
-        loss=[self._loss_sum, tf.cast(self._num_examples, tf.float32)]
-    )
-    for metric in self._metrics:
-      outputs[metric.name] = [
-          tf.identity(keras_utils.unwrap_keras_variable(v))
-          for v in metric.variables
-      ]
-    return outputs  # pyrefly: ignore[bad-return]
-
-  def metric_finalizers(
-      self,
-  ) -> collections.OrderedDict[str, keras_finalizer.KerasMetricFinalizer]:
-    finalizers = collections.OrderedDict(
-        # `loss` result is computed by `loss_sum` / `num_examples`.
-        loss=tf.function(func=lambda x: x[0] / x[1])
-    )
-    for metric, metric_builder in zip(self._metrics, self._metric_builders):
-      metric_name = metric.name
-      finalizers[metric_name] = keras_finalizer.create_keras_metric_finalizer(
-          metric_builder
-      )
-    return finalizers
-
-  @tf.function
-  def reset_metrics(self):
-    for metric in self._metrics:
-      metric.reset_state()
-    additional_metrics_variables = [self._loss_sum, self._num_examples]
-    for var in additional_metrics_variables:
-      var.assign(tf.zeros_like(var))
-
-
-def model_from_functional(
-    functional_model: FunctionalModel,
-    metric_constructors: Sequence[Callable[[], tf.keras.metrics.Metric]] = (),
-) -> variable.VariableModel:
-  """Converts a `FunctionalModel` to a `tff.learning.models.VariableModel`.
-
-  WARNING: The `metrics_constructors` argument will *replace* any metrics that
-  were originally attached to the `FunctionalModel` with new metrics.
-
-  Args:
-      functional_model: A `tff.learning.models.FunctionalModel` to convert.
-      metric_constructors: An optional sequence of callables that return newly
-        constructed `tf.keras.metrics.Metric` objects to attached to the output
-        `tff.learning.models.VariableModel`.
-
-  Returns:
-    A new `tff.learning.models.VariableModel` with the same behavior as
-    `functional_model`.
-  """
-  return _ModelFromFunctional(functional_model, metric_constructors)
 
 
 class KerasFunctionalModelError(Exception):
@@ -913,70 +759,3 @@ def functional_model_from_keras(
         '`keras_model` must be a `keras.Model` or a no-arg '
         'callable that returns a `keras.Model`.'
     )
-
-
-def keras_model_from_functional_weights(
-    *, model_weights: ModelWeights, keras_model: tf.keras.Model
-) -> tf.keras.Model:
-  """Creates a new Keras model using the model weights from a `FunctionalModel`.
-
-  This method is effectively the reverse of `functional_model_from_keras`. Since
-  the trained weights are external to the model, this method expects a nested
-  structure of tensors that was used to train a `FunctionalModel`
-
-  IMPORTANT: this method must be run in a graph context (e.g. inside a
-  `tf.Graph` context, or a `tff.tensorflow.computation` decorated callable),
-  otherwise the Keras model construction will differ from how the
-  `FunctionalModel` was originally created.
-
-  Args:
-    model_weights: A nested structure of tensors matching the structure of
-      `tff.learning.models.FunctionalModel.initial_weights` for a model
-      constructed using `functional_model_from_keras`.
-    keras_model: A Keras model to use for cloning a new model but with the input
-      weights.
-
-  Returns:
-    A newly constructed `tf.keras.Model` that matches the architecture of
-    the input `keras_model` argument but with the weight values from
-    `model_weights.
-  """
-  if tf.compat.v1.executing_eagerly_outside_functions():
-    raise ValueError(
-        '`keras_model_from_functional_weights()` can only be called from within'
-        ' a graph context.'
-    )
-
-  # Convert to mutable lists that we can `pop` weights off of.
-  trainable_weights, non_trainable_weights = [list(w) for w in model_weights]
-
-  def variable_creator_with_weights(next_creator_fn, **kwargs):
-    try:
-      if kwargs.get('trainable', True):
-        weight = trainable_weights.pop(0)
-      else:
-        weight = non_trainable_weights.pop(0)
-    except IndexError:
-      raise ValueError(
-          '`model_weights` contains fewer weights than `keras_model` uses, '
-          'check that the weights argument is matching the model type.'
-      ) from None
-    if 'initial_value' in kwargs:
-      kwargs['initial_value'] = weight
-    elif 'initializer' in kwargs:
-      kwargs['initializer'] = tf.compat.v1.constant_initializer(value=weight)
-    else:
-      raise ValueError(
-          "Can't set weights to a Keras model that creates variables without "
-          'initial values.'
-      )
-    return next_creator_fn(**kwargs)
-
-  with tf.variable_creator_scope(variable_creator_with_weights):
-    new_model = tf.keras.models.clone_model(keras_model)
-  if trainable_weights or non_trainable_weights:
-    raise ValueError(
-        '`model_weights` contained more variables than `keras_model` uses, '
-        'check that the weights argument is matching the model type.'
-    )
-  return new_model

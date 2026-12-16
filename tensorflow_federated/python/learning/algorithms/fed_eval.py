@@ -29,7 +29,6 @@ from tensorflow_federated.python.learning import loop_builder
 from tensorflow_federated.python.learning.metrics import sum_aggregation_factory
 from tensorflow_federated.python.learning.models import functional
 from tensorflow_federated.python.learning.models import model_weights as model_weights_lib
-from tensorflow_federated.python.learning.models import variable
 from tensorflow_federated.python.learning.templates import client_works
 from tensorflow_federated.python.learning.templates import composers
 from tensorflow_federated.python.learning.templates import distributors
@@ -93,7 +92,7 @@ def _build_functional_local_evaluation(
       # TODO: b/272099796 - Update `update_metrics_state` of FunctionalModel
       metrics_state = model.update_metrics_state(
           metrics_state,
-          batch_output=variable.BatchOutput(
+          batch_output=functional.BatchOutput(
               loss=batch_loss,
               predictions=batch_output,
               num_examples=batch_num_examples,

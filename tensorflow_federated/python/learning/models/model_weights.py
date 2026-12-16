@@ -25,7 +25,6 @@ from tensorflow_federated.python.common_libs import py_typecheck
 from tensorflow_federated.python.common_libs import structure
 from tensorflow_federated.python.core.environments.tensorflow_frontend import tensorflow_types
 from tensorflow_federated.python.learning.models import functional
-from tensorflow_federated.python.learning.models import variable
 
 
 class ModelWeights(NamedTuple):
@@ -44,7 +43,6 @@ class ModelWeights(NamedTuple):
   def from_model(
       cls,
       model: Union[
-          variable.VariableModel,
           tf.keras.Model,
           keras.Model,
           functional.FunctionalModel,
@@ -55,7 +53,6 @@ class ModelWeights(NamedTuple):
     py_typecheck.check_type(
         model,
         (
-            variable.VariableModel,
             tf.keras.Model,
             keras.Model,
             functional.FunctionalModel,
@@ -94,45 +91,30 @@ class ModelWeights(NamedTuple):
     )
 
   def assign_weights_to(
-      self, model: Union[variable.VariableModel, tf.keras.Model, keras.Model]
+      self, model: Union[tf.keras.Model, keras.Model]
   ) -> None:
     """Assign these TFF model weights to the weights of a model.
 
     Args:
-      model: A `keras.Model`, `tf.keras.Model` or
-        `tff.learning.models.VariableModel` instance to assign the weights to.
+      model: A `keras.Model` or `tf.keras.Model` instance to assign the weights
+        to.
     """
-    py_typecheck.check_type(
-        model, (variable.VariableModel, tf.keras.Model, keras.Model)
-    )
-    if isinstance(model, (tf.keras.Model, keras.Model)):
-      # We do not use `tf.nest.map_structure` here because
-      # tf.keras.Model.*weights are always flat lists and we want to be flexible
-      # between sequence types (e.g. tuple/list). `tf.nest` wille error if
-      # the types differ.
-      for var, t in zip(model.trainable_weights, self.trainable, strict=True):
-        var.assign(t)
-      # `FunctionalModel` and `ModelWeights.from_model(keras_model)` include all
-      # `non_trainable_variables` (such as Keras 3 `SeedGenerator` states),
-      # whereas legacy `_KerasModel` (`from_keras_model`) filters out
-      # `SeedGenerator` states to match `non_trainable_weights`.
-      if len(self.non_trainable) == len(model.non_trainable_variables):
-        non_trainable_targets = model.non_trainable_variables
-      else:
-        non_trainable_targets = model.non_trainable_weights
-      for var, t in zip(non_trainable_targets, self.non_trainable, strict=True):
-        var.assign(t)
+    py_typecheck.check_type(model, (tf.keras.Model, keras.Model))
+    # We do not use `tf.nest.map_structure` here because
+    # tf.keras.Model.*weights are always flat lists and we want to be flexible
+    # between sequence types (e.g. tuple/list). `tf.nest` will error if
+    # the types differ.
+    for var, t in zip(model.trainable_weights, self.trainable, strict=True):
+      var.assign(t)
+    # `FunctionalModel` and `ModelWeights.from_model(keras_model)` include all
+    # `non_trainable_variables` (such as Keras 3 `SeedGenerator` states),
+    # whereas `non_trainable_weights` excludes `SeedGenerator` states.
+    if len(self.non_trainable) == len(model.non_trainable_variables):
+      non_trainable_targets = model.non_trainable_variables
     else:
-      tf.nest.map_structure(
-          lambda var, t: var.assign(t),
-          model.trainable_variables,
-          self.trainable,
-      )
-      tf.nest.map_structure(
-          lambda var, t: var.assign(t),
-          model.non_trainable_variables,
-          self.non_trainable,
-      )
+      non_trainable_targets = model.non_trainable_weights
+    for var, t in zip(non_trainable_targets, self.non_trainable, strict=True):
+      var.assign(t)
 
   def convert_variables_to_arrays(self) -> 'ModelWeights':
     """Converts any internal `tf.Variable`s to numpy arrays."""
@@ -158,8 +140,6 @@ class ModelWeights(NamedTuple):
 
 def weights_type_from_model(
     model: Union[
-        variable.VariableModel,
-        Callable[[], variable.VariableModel],
         functional.FunctionalModel,
         tf.keras.Model,
         Callable[[], tf.keras.Model],
@@ -179,7 +159,6 @@ def weights_type_from_model(
   # Keras models are callable, so test for model instances before treating
   # `model` as a no-arg factory.
   model_types = (
-      variable.VariableModel,
       functional.FunctionalModel,
       tf.keras.Model,
       keras.Model,

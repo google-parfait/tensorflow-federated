@@ -37,7 +37,6 @@ from tensorflow_federated.python.learning.metrics import aggregator
 from tensorflow_federated.python.learning.metrics import types
 from tensorflow_federated.python.learning.models import functional
 from tensorflow_federated.python.learning.models import model_weights as model_weights_lib
-from tensorflow_federated.python.learning.models import variable
 from tensorflow_federated.python.learning.optimizers import optimizer as optimizer_base
 from tensorflow_federated.python.learning.templates import client_works
 
@@ -155,7 +154,7 @@ def build_functional_model_delta_update(
       # TODO: b/272099796 - Update `update_metrics_state` of FunctionalModel
       metrics_state = model.update_metrics_state(
           metrics_state,
-          batch_output=variable.BatchOutput(
+          batch_output=functional.BatchOutput(
               loss=batch_loss,
               predictions=batch_output,
               num_examples=batch_num_examples,

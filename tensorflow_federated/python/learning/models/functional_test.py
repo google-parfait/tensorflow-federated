@@ -16,18 +16,14 @@ import itertools
 from typing import Any, Optional
 
 from absl.testing import parameterized
-import federated_language
 import keras
 import numpy as np
 import tensorflow as tf
 
 from tensorflow_federated.python.core.backends.native import cpp_execution_contexts
 from tensorflow_federated.python.core.environments.tensorflow_frontend import variable_utils
-from tensorflow_federated.python.learning.metrics import aggregator
-from tensorflow_federated.python.learning.metrics import keras_utils
 from tensorflow_federated.python.learning.metrics import types
 from tensorflow_federated.python.learning.models import functional
-from tensorflow_federated.python.learning.models import variable
 
 
 def initial_weights():
@@ -87,7 +83,7 @@ def initialize_metrics() -> types.MetricsState:
 def update_metrics_state(
     state: types.MetricsState,
     labels: Any,
-    batch_output: variable.BatchOutput,
+    batch_output: functional.BatchOutput,
     sample_weight: Optional[Any] = None,
 ) -> types.MetricsState:
   del sample_weight  # Unused.
@@ -282,32 +278,6 @@ class FunctionalModelTest(tf.test.TestCase):
     self.assertAllClose(preds_eval, [[0.0]] * 5)
     self.assertAllEqual(updated_eval, (1,))
 
-  def test_model_from_functional_with_list_non_trainable_weights(self):
-    dataset = create_test_dataset()
-    example_batch = next(iter(dataset))
-    input_spec = dataset.element_spec
-    trainable_vars, _ = initial_weights()
-    weights_with_list_counter = (trainable_vars, [np.int32(0)])
-
-    @tf.function
-    def forward_pass_with_list_counter(model_weights, x, training):
-      preds = predict_on_batch(model_weights, x, training)
-      (step,) = model_weights[1]
-      next_step = step + 1 if training else step
-      return preds, [next_step]
-
-    functional_model = functional.FunctionalModel(
-        initial_weights=weights_with_list_counter,
-        forward_pass_on_batch_fn=forward_pass_with_list_counter,
-        loss_fn=loss,
-        input_spec=input_spec,
-    )
-    tff_model = functional.model_from_functional(functional_model)
-    tff_model.forward_pass(example_batch, training=True)
-    self.assertAllEqual(tff_model.non_trainable_variables, (1,))
-    tff_model.forward_pass(example_batch, training=True)
-    self.assertAllEqual(tff_model.non_trainable_variables, (2,))
-
   def test_loss(self):
     dataset = create_test_dataset()
     example_batch = next(iter(dataset))
@@ -378,7 +348,7 @@ class FunctionalModelTest(tf.test.TestCase):
           collections.OrderedDict(num_examples=(0.0,), accuracy=(0.0, 0.0)),
       )
     with self.subTest('update'):
-      batch_output = variable.BatchOutput(predictions=np.asarray([0, 1, 1]))
+      batch_output = functional.BatchOutput(predictions=np.asarray([0, 1, 1]))
       labels = np.asarray([0, 0, 1])
       updated_state = functional_model.update_metrics_state(
           state, labels=labels, batch_output=batch_output
@@ -427,7 +397,7 @@ class FunctionalModelTest(tf.test.TestCase):
               fetches=functional_model.update_metrics_state(
                   state_placeholder,
                   labels=labels,
-                  batch_output=variable.BatchOutput(predictions=predictions),
+                  batch_output=functional.BatchOutput(predictions=predictions),
               ),
               feed_dict={
                   predictions: np.asarray([0, 1, 1]),
@@ -491,376 +461,6 @@ class FunctionalModelTest(tf.test.TestCase):
     # Expect some amount of convergence after a few epochs of the dataset.
     self.assertLess(loss_value, 0.1)
     self.assertAllClose(trainable, ([[1.0, 2.0, 3.0]], [5.0]), atol=0.5)
-
-
-class ModelFromFunctionalModelTest(tf.test.TestCase, parameterized.TestCase):
-
-  def test_tff_model_from_functional_same_result(self):
-    dataset = create_test_dataset()
-    input_spec = dataset.element_spec
-    functional_model = functional.FunctionalModel(
-        initial_weights=initial_weights(),
-        predict_on_batch_fn=predict_on_batch,
-        loss_fn=loss,
-        input_spec=input_spec,
-    )
-    self.assert_variable_model_from_functional_same_result(
-        dataset, functional_model
-    )
-
-  def test_tff_model_from_functional_with_structure_same_result(self):
-    dataset = create_test_dataset()
-    input_spec = dataset.element_spec
-    functional_model = functional.FunctionalModel(
-        initial_weights=initial_weights(),
-        predict_on_batch_fn=predict_on_batch_with_structure,
-        loss_fn=loss_with_structure,
-        input_spec=input_spec,
-    )
-    self.assert_variable_model_from_functional_same_result(
-        dataset, functional_model
-    )
-
-  def assert_variable_model_from_functional_same_result(
-      self, dataset, functional_model
-  ):
-    tff_model = functional.model_from_functional(functional_model)
-
-    for training in [True, False]:
-      for batch in dataset:
-        tff_model_batch_output = tff_model.predict_on_batch(batch[0], training)
-        tff_model_batch_loss, _, tff_model_batch_num_examples = (
-            tff_model.forward_pass(batch, training)
-        )
-        functional_model_batch_output = functional_model.predict_on_batch(
-            functional_model.initial_weights, batch[0], training
-        )
-        functional_model_batch_loss = functional_model.loss(
-            output=functional_model_batch_output, label=batch[1]
-        )
-        functional_model_batch_num_examples = tf.shape(
-            tf.nest.flatten(functional_model_batch_output)[0]
-        )[0]
-
-        self.assertAllClose(
-            tff_model_batch_output, functional_model_batch_output
-        )
-        self.assertAllClose(tff_model_batch_loss, functional_model_batch_loss)
-        self.assertAllClose(
-            tff_model_batch_num_examples, functional_model_batch_num_examples
-        )
-
-  def test_tff_model_from_functional_updates_non_trainable_variables(self):
-    dataset = create_test_dataset()
-    trainable_vars, _ = initial_weights()
-
-    @tf.function
-    def forward_pass_with_counter(model_weights, x, training):
-      preds = predict_on_batch(model_weights, x, training)
-      (step,) = model_weights[1]
-      if training:
-        next_step = step + 1
-      else:
-        next_step = step
-      return preds, (next_step,)
-
-    functional_model = functional.FunctionalModel(
-        initial_weights=(trainable_vars, (np.int32(0),)),
-        predict_on_batch_fn=predict_on_batch,
-        forward_pass_on_batch_fn=forward_pass_with_counter,
-        loss_fn=loss,
-        input_spec=dataset.element_spec,
-    )
-    tff_model = functional.model_from_functional(functional_model)
-    example_batch = next(iter(dataset))
-    tff_model.forward_pass(example_batch, training=True)
-    self.assertAllEqual(tff_model.non_trainable_variables, (1,))
-    tff_model.forward_pass(example_batch, training=True)
-    self.assertAllEqual(tff_model.non_trainable_variables, (2,))
-    tff_model.forward_pass(example_batch, training=False)
-    self.assertAllEqual(tff_model.non_trainable_variables, (2,))
-
-  def test_tff_model_from_functional_converges(self):
-    dataset = create_test_dataset()
-    input_spec = dataset.element_spec
-    functional_model = functional.FunctionalModel(
-        initial_weights=initial_weights(),
-        predict_on_batch_fn=predict_on_batch,
-        loss_fn=loss,
-        input_spec=input_spec,
-    )
-    tff_model = functional.model_from_functional(functional_model)
-    optimizer = tf.keras.optimizers.SGD(learning_rate=0.05)
-    loss_value = None
-    num_epochs = 50
-    for batch in dataset.repeat(num_epochs):
-      with tf.GradientTape() as tape:
-        batch_output = tff_model.forward_pass(batch, training=True)
-      gradients = tape.gradient(
-          batch_output.loss, tff_model.trainable_variables
-      )
-      optimizer.apply_gradients(zip(gradients, tff_model.trainable_variables))
-      loss_value = batch_output.loss
-    # Expect some amount of convergence after a few epochs of the dataset.
-    self.assertLess(loss_value, 0.1)
-    self.assertAllClose(
-        tff_model.trainable_variables, ([[1.0, 2.0, 3.0]], [5.0]), atol=0.5
-    )
-    self.assertAllClose(
-        tff_model.report_local_unfinalized_metrics(),
-        collections.OrderedDict(loss=[1066.19628, 1250.0]),
-    )
-
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_tff_model_from_functional_fails_with_repeated_metric_names(
-      self, keras_module
-  ):
-    dataset = create_test_dataset()
-    input_spec = dataset.element_spec
-    functional_model = functional.FunctionalModel(
-        initial_weights=initial_weights(),
-        predict_on_batch_fn=predict_on_batch,
-        loss_fn=loss,
-        input_spec=input_spec,
-    )
-    metric_constructors = [
-        lambda: keras_module.metrics.MeanSquaredError(name='same_name'),
-        lambda: keras_module.metrics.RootMeanSquaredError(name='same_name'),
-    ]
-    with self.assertRaisesRegex(
-        ValueError, 'each metric should have a unique name'
-    ):
-      functional.model_from_functional(functional_model, metric_constructors)
-
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_tff_model_from_functional_binding_metrics_succeeds(
-      self, keras_module
-  ):
-    dataset = create_test_dataset()
-    input_spec = dataset.element_spec
-    functional_model = functional.FunctionalModel(
-        initial_weights=initial_weights(),
-        predict_on_batch_fn=predict_on_batch,
-        loss_fn=loss,
-        input_spec=input_spec,
-    )
-    metric_constructors = [
-        keras_module.metrics.MeanSquaredError,
-        keras_module.metrics.RootMeanSquaredError,
-    ]
-    tff_model = functional.model_from_functional(
-        functional_model, metric_constructors
-    )
-    optimizer = keras_module.optimizers.SGD(learning_rate=0.05)
-    loss_value = None
-    num_epochs = 50
-    for batch in dataset.repeat(num_epochs):
-      with tf.GradientTape() as tape:
-        batch_output = tff_model.forward_pass(batch, training=True)
-      gradients = tape.gradient(
-          batch_output.loss, tff_model.trainable_variables
-      )
-      optimizer.apply_gradients(zip(gradients, tff_model.trainable_variables))
-      loss_value = batch_output.loss
-    # Expect some amount of convergence after a few epochs of the dataset.
-    self.assertLess(loss_value, 0.1)
-    self.assertAllClose(
-        tff_model.trainable_variables, ([[1.0, 2.0, 3.0]], [5.0]), atol=0.5
-    )
-    self.assertAllClose(
-        tff_model.report_local_unfinalized_metrics(),
-        collections.OrderedDict(
-            # The model uses mean squred error as `loss`, so the other two
-            # metrics (`mean_squared_error` and `root_mean_squared_error`)
-            # should have the same state as `loss`.
-            loss=[1066.19628, 1250.0],
-            mean_squared_error=[1066.19628, 1250.0],
-            root_mean_squared_error=[1066.19628, 1250.0],
-        ),
-    )
-
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_tff_model_from_functional_overwrites_metrics(self, keras_module):
-    dataset = create_test_dataset()
-    input_spec = dataset.element_spec
-    functional_model = functional.FunctionalModel(
-        initial_weights=initial_weights(),
-        predict_on_batch_fn=predict_on_batch,
-        loss_fn=loss,
-        metrics_fns=(
-            initialize_metrics,
-            update_metrics_state,
-            finalize_metrics,
-        ),
-        input_spec=input_spec,
-    )
-    metric_constructors = [
-        keras_module.metrics.MeanSquaredError,
-        keras_module.metrics.RootMeanSquaredError,
-    ]
-    tff_model = functional.model_from_functional(
-        functional_model, metric_constructors
-    )
-    optimizer = keras_module.optimizers.SGD(learning_rate=0.05)
-    loss_value = None
-    num_epochs = 50
-    for batch in dataset.repeat(num_epochs):
-      with tf.GradientTape() as tape:
-        batch_output = tff_model.forward_pass(batch, training=True)
-      gradients = tape.gradient(
-          batch_output.loss, tff_model.trainable_variables
-      )
-      optimizer.apply_gradients(zip(gradients, tff_model.trainable_variables))
-      loss_value = batch_output.loss
-    # Expect some amount of convergence after a few epochs of the dataset.
-    self.assertLess(loss_value, 0.1)
-    self.assertAllClose(
-        tff_model.trainable_variables, ([[1.0, 2.0, 3.0]], [5.0]), atol=0.5
-    )
-    self.assertAllClose(
-        tff_model.report_local_unfinalized_metrics(),
-        collections.OrderedDict(
-            # The model uses mean squred error as `loss`, so the other two
-            # metrics (`mean_squared_error` and `root_mean_squared_error`)
-            # should have the same state as `loss`.
-            loss=[1066.19628, 1250.0],
-            mean_squared_error=[1066.19628, 1250.0],
-            root_mean_squared_error=[1066.19628, 1250.0],
-        ),
-    )
-
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_tff_model_from_functional_federated_aggregate_metrics_succeeds(
-      self, keras_module
-  ):
-    dataset = create_test_dataset()
-    input_spec = dataset.element_spec
-    functional_model = functional.FunctionalModel(
-        initial_weights=initial_weights(),
-        predict_on_batch_fn=predict_on_batch,
-        loss_fn=loss,
-        input_spec=input_spec,
-    )
-    metric_constructors = [
-        lambda: keras_module.metrics.MeanSquaredError(name='mse'),
-        lambda: keras_module.metrics.MeanAbsoluteError(name='mae'),
-    ]
-    tff_model = functional.model_from_functional(
-        functional_model, metric_constructors
-    )
-    client_1_local_outputs = collections.OrderedDict(
-        loss=[1.0, 2.0], mse=[1.0, 2.0], mae=[1.0, 2.0]
-    )
-    client_2_local_outputs = collections.OrderedDict(
-        loss=[2.0, 4.0], mse=[2.0, 2.0], mae=[1.0, 6.0]
-    )
-    metrics_aggregator = aggregator.sum_then_finalize
-    unfinalized_metrics_type = federated_language.to_type(
-        collections.OrderedDict(
-            loss=[np.float32, np.float32],
-            mse=[np.float32, np.float32],
-            mae=[np.float32, np.float32],
-        )
-    )
-
-    metrics_aggregation_computation = metrics_aggregator(
-        tff_model.metric_finalizers(), unfinalized_metrics_type
-    )
-
-    # Tell TFF that the argument is CLIENTS placed, so that when this
-    # computation is later invoked on a list of values, TFF will teach each
-    # element of the list as a single client value. This cannot be inferred from
-    # the value itself.
-    @federated_language.federated_computation(
-        federated_language.FederatedType(
-            unfinalized_metrics_type, federated_language.CLIENTS
-        )
-    )
-    def aggregate_metrics(metrics):
-      return metrics_aggregation_computation(metrics)
-
-    aggregated_metrics = aggregate_metrics(
-        [client_1_local_outputs, client_2_local_outputs]
-    )
-    self.assertAllClose(
-        aggregated_metrics,
-        # loss = (1.0+2.0)/(2.0+4.0) = 0.5
-        # mse = (1.0+2.0)/(2.0+2.0) = 0.75
-        # mae = (1.0+1.0)/(2.0+6.0) = 0.25
-        collections.OrderedDict(loss=0.5, mse=0.75, mae=0.25),
-    )
-
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_tff_model_from_functional_resets_metrics(self, keras_module):
-    dataset = create_test_dataset()
-    input_spec = dataset.element_spec
-    functional_model = functional.FunctionalModel(
-        initial_weights=initial_weights(),
-        predict_on_batch_fn=predict_on_batch,
-        loss_fn=loss,
-        input_spec=input_spec,
-    )
-    metric_constructors = [
-        keras_module.metrics.MeanSquaredError,
-        keras_module.metrics.RootMeanSquaredError,
-    ]
-    tff_model = functional.model_from_functional(
-        functional_model, metric_constructors
-    )
-    optimizer = keras_module.optimizers.SGD(learning_rate=0.05)
-
-    expected_initial_local_variables = [0.0, 0, 0.0, 0.0, 0.0, 0.0]
-    self.assertSequenceEqual(
-        tff_model.local_variables, expected_initial_local_variables
-    )
-
-    # Execute forward pass on the dataset, assert metrics are not zero.
-    for batch in dataset:
-      with tf.GradientTape() as tape:
-        batch_output = tff_model.forward_pass(batch, training=True)
-      gradients = tape.gradient(
-          batch_output.loss, tff_model.trainable_variables
-      )
-      optimizer.apply_gradients(zip(gradients, tff_model.trainable_variables))
-      loss_value = batch_output.loss
-    self.assertGreater(loss_value, 0)
-    self.assertAllClose(
-        tff_model.report_local_unfinalized_metrics(),
-        collections.OrderedDict(
-            loss=[876.11523, 25.0],
-            mean_squared_error=[876.11523, 25.0],
-            root_mean_squared_error=[876.11523, 25.0],
-        ),
-    )
-
-    # Reset metrics variables.
-    tff_model.reset_metrics()
-    self.assertSequenceEqual(
-        tff_model.local_variables, expected_initial_local_variables
-    )
-    self.assertEqual(
-        tff_model.report_local_unfinalized_metrics(),
-        collections.OrderedDict(
-            loss=[0, 0],
-            mean_squared_error=[0, 0],
-            root_mean_squared_error=[0, 0],
-        ),
-    )
 
 
 class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
@@ -936,7 +536,7 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
           functional_model.update_metrics_state,
           state=metrics_state_tensor_spec,
           labels=tf.TensorSpec([1], tf.float32),
-          batch_output=variable.BatchOutput(
+          batch_output=functional.BatchOutput(
               predictions=tf.TensorSpec([1], tf.float32)
           ),
       )
@@ -1268,122 +868,6 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
               tf.TensorSpec(shape=[None, 1]),
           ),
       )
-
-
-class KerasModelFromFunctionalWeightsTest(tf.test.TestCase):
-
-  def test_keras_model_created_in_graph(self):
-    model = tf.keras.models.Sequential([
-        tf.keras.layers.InputLayer(input_shape=[3]),
-        tf.keras.layers.BatchNormalization(
-            beta_initializer='zeros',
-            gamma_initializer='zeros',
-            moving_mean_initializer='zeros',
-            moving_variance_initializer='zeros',
-        ),
-        tf.keras.layers.Dense(
-            1, kernel_initializer='zeros', bias_initializer='zeros'
-        ),
-    ])
-    # Assert the initial variables are all zero.
-    self.assertAllClose(
-        model.variables, tf.nest.map_structure(tf.zeros_like, model.variables)
-    )
-    trainable_weights = (
-        # Batch norm: gamma, beta
-        np.ones(shape=[3]) * 1.0,
-        np.ones(shape=[3]) * 1.0,
-        # Dense: kernel, bias
-        np.ones(shape=[3, 1]) * 2.0,
-        np.ones(shape=[1]) * 2.0,
-    )
-    non_trainable_weights = (
-        # Batch norm: moving_mean, moving_variance
-        np.ones(shape=[3]) * 3.0,
-        np.ones(shape=[3]) * 3.0,
-    )
-    weights = (trainable_weights, non_trainable_weights)
-    # Now create a new keras model using the structure with model weights that
-    # are all twos.
-    with tf.Graph().as_default() as g:
-      new_model = functional.keras_model_from_functional_weights(
-          model_weights=weights, keras_model=model
-      )
-      initializer = tf.compat.v1.initializers.variables(
-          [keras_utils.unwrap_keras_variable(v) for v in new_model.variables]
-      )
-    with tf.compat.v1.Session(graph=g) as sess:
-      sess.run(initializer)
-      self.assertAllClose(
-          sess.run([
-              keras_utils.unwrap_keras_variable(v) for v in new_model.variables
-          ]),
-          # Note: the order of variables is not he same as the creation order,
-          # but rather in layer, then within-layer creation, order.
-          (
-              # Batch norm: gamma, beta, moving_mean, moving_variance
-              np.ones(shape=[3]) * 1.0,
-              np.ones(shape=[3]) * 1.0,
-              np.ones(shape=[3]) * 3.0,
-              np.ones(shape=[3]) * 3.0,
-              # Dense: kernel, bias
-              np.ones(shape=[3, 1]) * 2.0,
-              np.ones(shape=[1]) * 2.0,
-          ),
-      )
-
-  def test_keras_model_in_eager_fails(self):
-    model = tf.keras.models.Sequential([
-        tf.keras.layers.InputLayer(input_shape=[3]),
-        tf.keras.layers.Dense(
-            1, kernel_initializer='zeros', bias_initializer='zeros'
-        ),
-    ])
-    trainable_weights = (np.ones(shape=[3, 1]) * 2.0, np.ones(shape=[1]) * 2.0)
-    non_trainable_weights = ()
-    weights = (trainable_weights, non_trainable_weights)
-    with self.assertRaisesRegex(
-        ValueError, 'can only be called from within a graph context'
-    ):
-      functional.keras_model_from_functional_weights(
-          model_weights=weights, keras_model=model
-      )
-
-  def test_keras_model_too_few_weights_fails(self):
-    model = tf.keras.models.Sequential([
-        tf.keras.layers.InputLayer(input_shape=[3]),
-        tf.keras.layers.Dense(
-            1, kernel_initializer='zeros', bias_initializer='zeros'
-        ),
-    ])
-    trainable_weights = (np.ones(shape=[3, 1]) * 2.0,)
-    non_trainable_weights = ()
-    weights = (trainable_weights, non_trainable_weights)
-    with tf.Graph().as_default():
-      with self.assertRaisesRegex(ValueError, 'contains fewer weights'):
-        functional.keras_model_from_functional_weights(
-            model_weights=weights, keras_model=model
-        )
-
-  def test_keras_model_too_many_weights_fails(self):
-    model = tf.keras.models.Sequential([
-        tf.keras.layers.InputLayer(input_shape=[3]),
-        tf.keras.layers.Dense(
-            1, kernel_initializer='zeros', bias_initializer='zeros'
-        ),
-    ])
-    trainable_weights = (
-        np.ones(shape=[3, 1]) * 2.0,
-        np.ones(shape=[1]) * 2.0,
-        np.ones(shape=[3, 1]) * 2.0,
-    )
-    non_trainable_weights = ()
-    weights = (trainable_weights, non_trainable_weights)
-    with tf.Graph().as_default():
-      with self.assertRaisesRegex(ValueError, 'contained more variables'):
-        functional.keras_model_from_functional_weights(
-            model_weights=weights, keras_model=model
-        )
 
 
 if __name__ == '__main__':
