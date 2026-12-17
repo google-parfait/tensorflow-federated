@@ -27,6 +27,7 @@ py_library(
         "//tensorflow_federated/python/common_libs:py_typecheck",
         "//tensorflow_federated/python/common_libs:structure",
         "//tensorflow_federated/python/core/environments/tensorflow_frontend:tensorflow_types",
+        "//tensorflow_federated/python/learning/metrics:keras_utils",
         "@federated_language//federated_language",
         "@pypi//keras",
         "@pypi//numpy",
@@ -50,13 +51,11 @@ py_library(
     srcs = ["functional.py"],
     deps = [
         "//tensorflow_federated/python/common_libs:py_typecheck",
-        "//tensorflow_federated/python/core/environments/tensorflow_frontend:variable_utils",
         "//tensorflow_federated/python/learning/metrics:keras_utils",
         "//tensorflow_federated/python/learning/metrics:types",
         "@pypi//keras",
         "@pypi//numpy",
         "@pypi//tensorflow",
-        "@pypi//typing_extensions",
     ],
 )
 
@@ -66,9 +65,7 @@ py_test(
     deps = [
         ":functional",
         "//tensorflow_federated/python/core/backends/native:cpp_execution_contexts",
-        "//tensorflow_federated/python/core/environments/tensorflow_frontend:variable_utils",
         "//tensorflow_federated/python/learning/metrics:types",
-        "@pypi//absl_py",
         "@pypi//keras",
         "@pypi//numpy",
         "@pypi//tensorflow",

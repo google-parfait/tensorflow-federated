@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import collections
+import functools
 import itertools
 
 from absl.testing import parameterized
@@ -341,6 +342,100 @@ class CreateFunctionalMetricTest(tf.test.TestCase, parameterized.TestCase):
     self.assertIs(keras_utils.unwrap_keras_variable(tf_var), tf_var)
     tensor = tf.constant([1.0, 2.0])
     self.assertIs(keras_utils.unwrap_keras_variable(tensor), tensor)
+
+  def test_rejects_tf_keras_metric(self):
+    if issubclass(tf.keras.metrics.Metric, keras.metrics.Metric):
+      self.skipTest('`tf.keras` re-exports Keras 3 in this environment.')
+    with self.assertRaisesRegex(TypeError, 'non-keras.metrics.Metric'):
+      keras_utils.create_functional_metric_fns(tf.keras.metrics.Accuracy)
+
+  def test_ordered_dict_metrics_constructor(self):
+    metrics_constructor = collections.OrderedDict(
+        accuracy=keras.metrics.Accuracy,
+        precision=functools.partial(keras.metrics.Precision, thresholds=[0.5]),
+    )
+    initialize, update, finalize = keras_utils.create_functional_metric_fns(
+        metrics_constructor
+    )
+    expected_metrics = collections.OrderedDict(
+        accuracy=keras.metrics.Accuracy(),
+        precision=keras.metrics.Precision(thresholds=[0.5]),
+    )
+    state = initialize()
+    self.assertAllClose(
+        state, tf.nest.map_structure(lambda m: m.variables, expected_metrics)
+    )
+    predictions = np.asarray([0.25, 0.75, 1.0], dtype=np.float32)
+    labels = np.asarray([0.0, 0.0, 1.0], dtype=np.float32)
+    batch_output = _BatchOutput(predictions=predictions)
+    state = update(state, labels=labels, batch_output=batch_output)
+    tf.nest.map_structure(
+        lambda m: m.update_state(y_true=labels, y_pred=predictions),
+        expected_metrics,
+    )
+    self.assertAllClose(
+        finalize(state),
+        tf.nest.map_structure(lambda m: m.result(), expected_metrics),
+    )
+
+  @parameterized.named_parameters(
+      ('int', 123),
+      ('plain_dict', {'accuracy': keras.metrics.Accuracy}),
+  )
+  def test_rejects_non_callable_or_plain_dict_constructor(
+      self, invalid_constructor
+  ):
+    with self.assertRaisesRegex(TypeError, 'callable or'):
+      keras_utils.create_functional_metric_fns(invalid_constructor)
+
+  @parameterized.named_parameters(
+      ('int_factory', lambda: 42),
+      ('loss_constructor', keras.losses.MeanSquaredError),
+  )
+  def test_rejects_non_keras_metric_return_value(self, invalid_constructor):
+    with self.assertRaisesRegex(TypeError, 'non-keras.metrics.Metric'):
+      keras_utils.create_functional_metric_fns(invalid_constructor)
+
+  def test_wraps_value_error_from_metrics_constructor(self):
+    def failing_constructor():
+      raise ValueError('boom')
+
+    with self.assertRaisesRegex(ValueError, 'must return a'):
+      keras_utils.create_functional_metric_fns(failing_constructor)
+
+  def test_rejects_ordered_dict_with_non_str_keys(self):
+    with self.assertRaisesRegex(TypeError, 'keyed by'):
+      keras_utils.create_functional_metric_fns(
+          collections.OrderedDict([(1, keras.metrics.Accuracy)])
+      )
+
+  def test_update_forwards_sample_weight(self):
+    initialize, update, finalize = keras_utils.create_functional_metric_fns(
+        keras.metrics.BinaryAccuracy
+    )
+    expected_metric = keras.metrics.BinaryAccuracy()
+    state = initialize()
+    predictions = np.asarray([0.9, 0.9], dtype=np.float32)
+    labels = np.asarray([1.0, 0.0], dtype=np.float32)
+    sample_weight = np.asarray([3.0, 1.0], dtype=np.float32)
+    expected_metric.update_state(
+        y_true=labels, y_pred=predictions, sample_weight=sample_weight
+    )
+    state = update(
+        state,
+        labels=labels,
+        batch_output=_BatchOutput(predictions=predictions),
+        sample_weight=sample_weight,
+    )
+    self.assertAllClose(finalize(state), expected_metric.result())
+
+  def test_update_rejects_batch_output_without_predictions(self):
+    initialize, update, _ = keras_utils.create_functional_metric_fns(
+        keras.metrics.Accuracy
+    )
+    state = initialize()
+    with self.assertRaisesRegex(ValueError, 'predictions'):
+      update(state, labels=[1.0], batch_output=object())
 
 
 if __name__ == '__main__':

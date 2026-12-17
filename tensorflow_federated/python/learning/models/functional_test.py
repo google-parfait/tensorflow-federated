@@ -15,13 +15,11 @@ import collections
 import itertools
 from typing import Any, Optional
 
-from absl.testing import parameterized
 import keras
 import numpy as np
 import tensorflow as tf
 
 from tensorflow_federated.python.core.backends.native import cpp_execution_contexts
-from tensorflow_federated.python.core.environments.tensorflow_frontend import variable_utils
 from tensorflow_federated.python.learning.metrics import types
 from tensorflow_federated.python.learning.models import functional
 
@@ -116,10 +114,10 @@ def finalize_metrics(state: types.MetricsState) -> Any:
   )
 
 
-def create_test_keras_model(keras_module=keras, input_shape=(1,)):
-  return keras_module.models.Sequential([
-      keras_module.layers.InputLayer(input_shape=input_shape),
-      keras_module.layers.Dense(
+def create_test_keras_model(input_shape=(1,)):
+  return keras.models.Sequential([
+      keras.layers.InputLayer(shape=input_shape),
+      keras.layers.Dense(
           1, kernel_initializer='zeros', bias_initializer='zeros'
       ),
   ])
@@ -442,7 +440,7 @@ class FunctionalModelTest(tf.test.TestCase):
         loss_fn=loss,
         input_spec=input_spec,
     )
-    optimizer = tf.keras.optimizers.SGD(learning_rate=0.05)
+    optimizer = keras.optimizers.SGD(learning_rate=0.05)
     variables = tf.nest.map_structure(
         tf.Variable, functional_model.initial_weights
     )
@@ -463,7 +461,7 @@ class FunctionalModelTest(tf.test.TestCase):
     self.assertAllClose(trainable, ([[1.0, 2.0, 3.0]], [5.0]), atol=0.5)
 
 
-class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
+class FunctionalModelFromKerasTest(tf.test.TestCase):
 
   def assert_variableless_function(self, fn, *args, **kwargs):
     graph_def = fn.get_concrete_function(*args, **kwargs).graph.as_graph_def()
@@ -472,12 +470,8 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
     )
     self.assertEmpty([node.op for node in all_nodes if 'Variable' in node.op])
 
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_construct_from_keras(self, keras_module):
-    keras_model = create_test_keras_model(keras_module=keras_module)
+  def test_construct_from_keras(self):
+    keras_model = create_test_keras_model()
     # Assign some variables after initialization so we can assert that they
     # were cloned into the FunctionalModel.
     tf.nest.map_structure(
@@ -487,10 +481,10 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
     y_spec = tf.TensorSpec([None, 1], dtype=tf.int32)
     functional_model = functional.functional_model_from_keras(
         keras_model=keras_model,
-        loss_fn=keras_module.losses.MeanSquaredError(),
+        loss_fn=keras.losses.MeanSquaredError(),
         input_spec=(x_spec, y_spec),
         metrics_constructor=collections.OrderedDict(
-            accuracy=keras_module.metrics.MeanSquaredError
+            accuracy=keras.metrics.MeanSquaredError
         ),
     )
     self.assertIsInstance(functional_model, functional.FunctionalModel)
@@ -549,34 +543,10 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
         functional_model.initial_weights,
     )
 
-  def test_predict_on_batch_keras_outside_graph_fails(self):
-    # In OSS TensorFlow 2.16+, `tf.keras` re-exports Keras 3 (`keras.Model`).
-    # `functional_model_from_keras` dispatches `keras.Model` instances to the
-    # stateless Keras 3 path, which supports eager execution outside a graph.
-    if issubclass(tf.keras.Model, keras.Model):
-      self.skipTest('`tf.keras` re-exports Keras 3 in this environment.')
-    dataset = create_test_dataset()
-    example_batch = next(iter(dataset))
-    functional_model = functional.functional_model_from_keras(
-        keras_model=create_test_keras_model(keras_module=tf.keras),
-        loss_fn=tf.keras.losses.MeanSquaredError(),
-        input_spec=(
-            tf.TensorSpec([None, 1], dtype=tf.float32),
-            tf.TensorSpec([None, 1], dtype=tf.int32),
-        ),
-    )
-    with self.assertRaisesRegex(
-        functional.KerasFunctionalModelError,
-        'only usable inside a `tff.tensorflow.computation`',
-    ):
-      functional_model.predict_on_batch(
-          functional_model.initial_weights, example_batch[0]
-      )
-
   def test_predict_on_batch_keras_outside_graph_succeeds(self):
     dataset = create_test_dataset()
     example_batch = next(iter(dataset))
-    keras_model = create_test_keras_model(keras_module=keras, input_shape=(3,))
+    keras_model = create_test_keras_model(input_shape=(3,))
     functional_model = functional.functional_model_from_keras(
         keras_model=keras_model,
         loss_fn=keras.losses.MeanSquaredError(),
@@ -615,31 +585,6 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
         ),
         shared_layer_model(example_batch[0]),
     )
-
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_construct_from_keras_callable_succeeds(self, keras_module):
-    dataset = create_test_dataset()
-    functional_model = functional.functional_model_from_keras(
-        keras_model=lambda: create_test_keras_model(
-            keras_module=keras_module, input_shape=(3,)
-        ),
-        loss_fn=keras_module.losses.MeanSquaredError(),
-        input_spec=dataset.element_spec,
-    )
-    self.assertLen(functional_model.initial_weights[0], 2)
-    model_weights_tensor_spec = tf.nest.map_structure(
-        lambda n: tf.TensorSpec(n.shape, tf.dtypes.as_dtype(n.dtype)),
-        functional_model.initial_weights,
-    )
-    with tf.Graph().as_default():
-      self.assert_variableless_function(
-          functional_model.predict_on_batch,
-          model_weights=model_weights_tensor_spec,
-          x=dataset.element_spec[0],
-      )
 
   def test_keras_3_model_with_dropout_succeeds(self):
     dataset = create_test_dataset()
@@ -703,7 +648,7 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
     self.assertAllEqual(non_trainable_2[0], eval_non_trainable[0])
 
   def test_keras_3_model_converted_in_graph_fails(self):
-    keras_model = create_test_keras_model(keras_module=keras, input_shape=(3,))
+    keras_model = create_test_keras_model(input_shape=(3,))
     with tf.Graph().as_default():
       with self.assertRaisesRegex(
           functional.KerasFunctionalModelError,
@@ -718,12 +663,8 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
             ),
         )
 
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_keras_model_with_non_none_sample_weights_fails(self, keras_module):
-    keras_model = create_test_keras_model(keras_module=keras_module)
+  def test_keras_model_with_non_none_sample_weights_fails(self):
+    keras_model = create_test_keras_model()
 
     def loss_fn_with_non_none_sample_weight(y_true, y_pred, sample_weight=2.0):
       return (
@@ -759,83 +700,57 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
         functional.FunctionalModel,
     )
 
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_construct_from_keras_converges(self, keras_module):
+  def test_construct_from_keras_converges(self):
     functional_model = functional.functional_model_from_keras(
-        keras_model=create_test_keras_model(keras_module=keras_module),
-        loss_fn=keras_module.losses.MeanSquaredError(),
+        keras_model=create_test_keras_model(),
+        loss_fn=keras.losses.MeanSquaredError(),
         input_spec=(
             tf.TensorSpec([None, 1], dtype=tf.float32),
             tf.TensorSpec([None, 1], dtype=tf.int32),
         ),
     )
-    with tf.Graph().as_default() as test_graph:
-      # Capture all the variables for later initialization in the session,
-      # otherwise it's hard to get our hands on the Keras-owned variables.
-      variable_creation_scope = variable_utils.record_variable_creation_scope()
-      with variable_creation_scope as captured_variables:
-        # Create data satisfying y = 2*x + 1
-        dataset = tf.data.Dataset.from_tensor_slices((
-            # Features
-            [[1.0], [2.0], [3.0]],
-            # Labels.
-            [[3.0], [5.0], [7.0]],
-        )).batch(1)
-        variables = tf.nest.map_structure(
-            tf.Variable, functional_model.initial_weights
+    # Create data satisfying y = 2*x + 1
+    dataset = tf.data.Dataset.from_tensor_slices((
+        # Features
+        [[1.0], [2.0], [3.0]],
+        # Labels.
+        [[3.0], [5.0], [7.0]],
+    )).batch(1)
+    variables = tf.nest.map_structure(
+        tf.Variable, functional_model.initial_weights
+    )
+    optimizer = keras.optimizers.SGD(learning_rate=0.01)
+
+    batch_input = next(iter(dataset))
+    batch_output = functional_model.predict_on_batch(
+        variables, batch_input[0], training=True
+    )
+    initial_loss = final_loss = functional_model.loss(
+        batch_output, batch_input[1]
+    )
+    trainable = variables[0]
+    for batch in dataset.repeat(30):
+      with tf.GradientTape() as tape:
+        batch_output = functional_model.predict_on_batch(
+            variables, batch[0], training=True
         )
-        optimizer = tf.keras.optimizers.SGD(learning_rate=0.01)
-
-        @tf.function
-        def train():
-          weights = tf.nest.map_structure(lambda v: v.read_value(), variables)
-          batch_input = next(iter(dataset))
-          batch_output = functional_model.predict_on_batch(
-              weights, batch_input[0], training=True
-          )
-          initial_loss = loss_value = functional_model.loss(
-              batch_output, batch_input[1]
-          )
-          trainable = variables[0]
-          for batch in dataset.repeat(30):
-            with tf.GradientTape() as tape:
-              weights = tf.nest.map_structure(
-                  lambda v: v.read_value(), variables
-              )
-              tape.watch(weights[0])
-              batch_output = functional_model.predict_on_batch(
-                  weights, batch[0], training=True
-              )
-              batch_loss = functional_model.loss(batch_output, batch[1])
-            gradients = tape.gradient(batch_loss, weights[0])
-            optimizer.apply_gradients(zip(gradients, trainable))
-            loss_value = batch_loss
-          return initial_loss, loss_value
-
-        initial_loss, final_loss = train()
-    with tf.compat.v1.Session(graph=test_graph) as sess:
-      sess.run(tf.compat.v1.initializers.variables(captured_variables))
-      initial_loss, final_loss = sess.run([initial_loss, final_loss])
+        batch_loss = functional_model.loss(batch_output, batch[1])
+      gradients = tape.gradient(batch_loss, trainable)
+      optimizer.apply_gradients(zip(gradients, trainable))
+      final_loss = batch_loss
     # Expect some amount of convergence after a few epochs of the dataset.
     self.assertGreater(initial_loss, 2.0)
     self.assertLess(final_loss, 0.2)
 
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_keras_model_with_non_trainable_variables(self, keras_module):
-    inputs = keras_module.layers.Input(shape=[1])
-    d = keras_module.layers.Dense(1)
+  def test_keras_model_with_non_trainable_variables(self):
+    inputs = keras.layers.Input(shape=[1])
+    d = keras.layers.Dense(1)
     d.trainable = False
     outputs = d(inputs)
-    keras_model = keras_module.Model(inputs=inputs, outputs=outputs)
+    keras_model = keras.Model(inputs=inputs, outputs=outputs)
     functional_model = functional.functional_model_from_keras(
         keras_model,
-        keras_module.losses.MeanSquaredError(),
+        keras.losses.MeanSquaredError(),
         input_spec=(
             tf.TensorSpec(shape=[None, 1]),
             tf.TensorSpec(shape=[None, 1]),
@@ -848,25 +763,215 @@ class FunctionalModelFromKerasTest(tf.test.TestCase, parameterized.TestCase):
         msg='We expect two variables, one for the kernel and one for the bias.',
     )
 
-  @parameterized.named_parameters(
-      ('keras_2', tf.keras),
-      ('keras_3', keras),
-  )
-  def test_keras_model_with_batch_normalization_fails(self, keras_module):
-    model = keras_module.models.Sequential([
-        keras_module.layers.InputLayer(input_shape=[10]),
-        keras_module.layers.BatchNormalization(),
+  def test_keras_model_with_batch_normalization_fails(self):
+    model = keras.models.Sequential([
+        keras.layers.InputLayer(shape=[10]),
+        keras.layers.BatchNormalization(),
     ])
     with self.assertRaisesRegex(
         functional.KerasFunctionalModelError, 'batch normalization'
     ):
       functional.functional_model_from_keras(
           model,
-          keras_module.losses.MeanSquaredError(),
+          keras.losses.MeanSquaredError(),
           input_spec=(
               tf.TensorSpec(shape=[None, 10]),
               tf.TensorSpec(shape=[None, 1]),
           ),
+      )
+
+  def test_keras_model_with_nested_batch_normalization_fails(self):
+    inner_model = keras.Sequential([
+        keras.layers.InputLayer(shape=[10]),
+        keras.layers.BatchNormalization(),
+    ])
+    inputs = keras.layers.Input(shape=[10])
+    outputs = keras.layers.Dense(1)(inner_model(inputs))
+    outer_model = keras.Model(inputs=inputs, outputs=outputs)
+    with self.assertRaisesRegex(
+        functional.KerasFunctionalModelError, 'batch normalization'
+    ):
+      functional.functional_model_from_keras(
+          outer_model,
+          keras.losses.MeanSquaredError(),
+          input_spec=(
+              tf.TensorSpec(shape=[None, 10]),
+              tf.TensorSpec(shape=[None, 1]),
+          ),
+      )
+
+  def test_unbuilt_sequential_model_is_symbolically_built(self):
+    keras_model = keras.Sequential([keras.layers.Dense(1)])
+    self.assertFalse(keras_model.built)
+    input_spec = (
+        tf.TensorSpec(shape=[None, 3], dtype=tf.float32),
+        tf.TensorSpec(shape=[None, 1], dtype=tf.float32),
+    )
+    functional_model = functional.functional_model_from_keras(
+        keras_model,
+        keras.losses.MeanSquaredError(),
+        input_spec=input_spec,
+    )
+    self.assertTrue(keras_model.built)
+    self.assertLen(functional_model.initial_weights[0], 2)
+    x = tf.constant([[1.0, 2.0, 3.0]], dtype=tf.float32)
+    self.assertAllClose(
+        functional_model.predict_on_batch(
+            functional_model.initial_weights, x, training=False
+        ),
+        keras_model(x, training=False),
+    )
+
+  def test_mapping_input_spec_builds_unbuilt_model(self):
+    keras_model = keras.Sequential([keras.layers.Dense(1)])
+    self.assertFalse(keras_model.built)
+    input_spec = collections.OrderedDict(
+        x=tf.TensorSpec(shape=[None, 3], dtype=tf.float32),
+        y=tf.TensorSpec(shape=[None, 1], dtype=tf.float32),
+    )
+    functional_model = functional.functional_model_from_keras(
+        keras_model,
+        keras.losses.MeanSquaredError(),
+        input_spec=input_spec,
+    )
+    self.assertTrue(keras_model.built)
+    x = tf.constant([[1.0, 2.0, 3.0]], dtype=tf.float32)
+    self.assertAllClose(
+        functional_model.predict_on_batch(
+            functional_model.initial_weights, x, training=False
+        ),
+        keras_model(x, training=False),
+    )
+
+  def test_default_noop_metrics_fns(self):
+    keras_model = create_test_keras_model()
+    functional_model = functional.functional_model_from_keras(
+        keras_model,
+        keras.losses.MeanSquaredError(),
+        input_spec=(
+            tf.TensorSpec(shape=[None, 1]),
+            tf.TensorSpec(shape=[None, 1]),
+        ),
+        metrics_constructor=None,
+    )
+    state = functional_model.initialize_metrics_state()
+    self.assertEmpty(state)
+    updated = functional_model.update_metrics_state(
+        state,
+        labels=tf.constant([[1.0]]),
+        batch_output=tf.constant([[1.0]]),
+    )
+    self.assertEmpty(updated)
+    self.assertEmpty(functional_model.finalize_metrics(updated))
+
+  def test_loss_with_two_arg_callable_loss_fn(self):
+    def two_arg_mse(y_true, y_pred):
+      return tf.reduce_mean(tf.square(y_true - y_pred))
+
+    keras_model = create_test_keras_model()
+    functional_model = functional.functional_model_from_keras(
+        keras_model,
+        two_arg_mse,
+        input_spec=(
+            tf.TensorSpec(shape=[None, 1]),
+            tf.TensorSpec(shape=[None, 1]),
+        ),
+    )
+    output = tf.constant([[3.0], [5.0]], dtype=tf.float32)
+    label = tf.constant([[1.0], [2.0]], dtype=tf.float32)
+    self.assertAllClose(functional_model.loss(output, label), 6.5)
+
+  def test_loss_forwards_sample_weight(self):
+    keras_model = create_test_keras_model()
+    loss_fn = keras.losses.MeanSquaredError()
+    functional_model = functional.functional_model_from_keras(
+        keras_model,
+        loss_fn,
+        input_spec=(
+            tf.TensorSpec(shape=[None, 1]),
+            tf.TensorSpec(shape=[None, 1]),
+        ),
+    )
+    output = tf.constant([[3.0], [5.0]], dtype=tf.float32)
+    label = tf.constant([[1.0], [2.0]], dtype=tf.float32)
+    sample_weight = tf.constant([1.0, 3.0], dtype=tf.float32)
+    self.assertAllClose(
+        functional_model.loss(output, label, sample_weight=sample_weight),
+        loss_fn(y_true=label, y_pred=output, sample_weight=sample_weight),
+    )
+
+  def test_rejects_tf_keras_model(self):
+    if issubclass(tf.keras.Model, keras.Model):
+      self.skipTest('`tf.keras` re-exports Keras 3 in this environment.')
+    input_spec = (
+        tf.TensorSpec(shape=[None, 1]),
+        tf.TensorSpec(shape=[None, 1]),
+    )
+    tf_keras_model = tf.keras.Sequential([
+        tf.keras.layers.InputLayer(input_shape=[1]),
+        tf.keras.layers.Dense(1),
+    ])
+    with self.assertRaisesRegex(ValueError, 'keras.Model'):
+      functional.functional_model_from_keras(
+          tf_keras_model,
+          keras.losses.MeanSquaredError(),
+          input_spec=input_spec,
+      )
+
+  def test_rejects_callable_model_factory(self):
+    input_spec = (
+        tf.TensorSpec(shape=[None, 1]),
+        tf.TensorSpec(shape=[None, 1]),
+    )
+    with self.assertRaisesRegex(ValueError, 'keras.Model'):
+      functional.functional_model_from_keras(
+          create_test_keras_model,
+          keras.losses.MeanSquaredError(),
+          input_spec=input_spec,
+      )
+
+  def test_rejects_non_model_object(self):
+    class _CallableModule(tf.Module):
+
+      def __call__(self, x):
+        return x
+
+    input_spec = (
+        tf.TensorSpec(shape=[None, 1]),
+        tf.TensorSpec(shape=[None, 1]),
+    )
+    for invalid_model in (None, 0, _CallableModule()):
+      with self.assertRaisesRegex(ValueError, 'keras.Model'):
+        functional.functional_model_from_keras(
+            invalid_model,
+            keras.losses.MeanSquaredError(),
+            input_spec=input_spec,
+        )
+
+  def test_rejects_non_callable_loss(self):
+    input_spec = (
+        tf.TensorSpec(shape=[None, 1]),
+        tf.TensorSpec(shape=[None, 1]),
+    )
+    with self.assertRaisesRegex(ValueError, 'keras.losses.Loss'):
+      functional.functional_model_from_keras(
+          create_test_keras_model(),
+          0,
+          input_spec=input_spec,
+      )
+
+  def test_rejects_tf_keras_loss(self):
+    if issubclass(tf.keras.losses.Loss, keras.losses.Loss):
+      self.skipTest('`tf.keras` re-exports Keras 3 in this environment.')
+    input_spec = (
+        tf.TensorSpec(shape=[None, 1]),
+        tf.TensorSpec(shape=[None, 1]),
+    )
+    with self.assertRaisesRegex(ValueError, 'keras.losses.Loss'):
+      functional.functional_model_from_keras(
+          create_test_keras_model(),
+          tf.keras.losses.MeanSquaredError(),
+          input_spec=input_spec,
       )
 
 

@@ -24,6 +24,7 @@ import tensorflow as tf
 from tensorflow_federated.python.common_libs import py_typecheck
 from tensorflow_federated.python.common_libs import structure
 from tensorflow_federated.python.core.environments.tensorflow_frontend import tensorflow_types
+from tensorflow_federated.python.learning.metrics import keras_utils
 from tensorflow_federated.python.learning.models import functional
 
 
@@ -42,44 +43,34 @@ class ModelWeights(NamedTuple):
   @classmethod
   def from_model(
       cls,
-      model: Union[
-          tf.keras.Model,
-          keras.Model,
-          functional.FunctionalModel,
-      ],
+      model: Union[keras.Model, functional.FunctionalModel],
   ) -> 'ModelWeights':
     """Creates a `ModelWeights` instance from a model."""
-
-    py_typecheck.check_type(
-        model,
-        (
-            tf.keras.Model,
-            keras.Model,
-            functional.FunctionalModel,
-        ),
-    )
+    py_typecheck.check_type(model, (keras.Model, functional.FunctionalModel))
     if isinstance(model, functional.FunctionalModel):
       return cls(*model.initial_weights)
-    elif (
-        isinstance(model, (tf.keras.Model, keras.Model))
-        and tf.executing_eagerly()
-        and not tf.inside_function()
-    ):
-
-      def _unwrap_variable(v):
-        # Unwrap Keras 3 variables.
-        match v:
-          case keras.Variable():
-            return tf.identity(v.value)
-          case _:
-            return v
-
+    elif tf.executing_eagerly() and not tf.inside_function():
       return cls(
-          [_unwrap_variable(v) for v in model.trainable_variables],
-          [_unwrap_variable(v) for v in model.non_trainable_variables],
+          [
+              tf.identity(keras_utils.unwrap_keras_variable(v))
+              for v in model.trainable_variables
+          ],
+          [
+              tf.identity(keras_utils.unwrap_keras_variable(v))
+              for v in model.non_trainable_variables
+          ],
       )
     else:
-      return cls(model.trainable_variables, model.non_trainable_variables)
+      return cls(
+          [
+              keras_utils.unwrap_keras_variable(v)
+              for v in model.trainable_variables
+          ],
+          [
+              keras_utils.unwrap_keras_variable(v)
+              for v in model.non_trainable_variables
+          ],
+      )
 
   @classmethod
   def from_tff_result(cls, struct):
@@ -90,18 +81,15 @@ class ModelWeights(NamedTuple):
         [value for _, value in structure._to_elements(struct.non_trainable)],  # pylint: disable=protected-access
     )
 
-  def assign_weights_to(
-      self, model: Union[tf.keras.Model, keras.Model]
-  ) -> None:
+  def assign_weights_to(self, model: keras.Model) -> None:
     """Assign these TFF model weights to the weights of a model.
 
     Args:
-      model: A `keras.Model` or `tf.keras.Model` instance to assign the weights
-        to.
+      model: A `keras.Model` instance to assign the weights to.
     """
-    py_typecheck.check_type(model, (tf.keras.Model, keras.Model))
+    py_typecheck.check_type(model, keras.Model)
     # We do not use `tf.nest.map_structure` here because
-    # tf.keras.Model.*weights are always flat lists and we want to be flexible
+    # keras.Model.*weights are always flat lists and we want to be flexible
     # between sequence types (e.g. tuple/list). `tf.nest` will error if
     # the types differ.
     for var, t in zip(model.trainable_weights, self.trainable, strict=True):
@@ -141,8 +129,6 @@ class ModelWeights(NamedTuple):
 def weights_type_from_model(
     model: Union[
         functional.FunctionalModel,
-        tf.keras.Model,
-        Callable[[], tf.keras.Model],
         keras.Model,
         Callable[[], keras.Model],
     ],
@@ -156,20 +142,20 @@ def weights_type_from_model(
     A `federated_language.StructType` representing the TFF type of the
     `ModelWeights` structure for `model`.
   """
-  # Keras models are callable, so test for model instances before treating
-  # `model` as a no-arg factory.
-  model_types = (
-      functional.FunctionalModel,
-      tf.keras.Model,
-      keras.Model,
-  )
-  if not isinstance(model, model_types) and callable(model):
+  model_types = (functional.FunctionalModel, keras.Model)
+  # Keras models and other `tf.Module`s are callable, so test for model
+  # instances before treating `model` as a no-arg factory.
+  if callable(model) and not isinstance(model, model_types + (tf.Module,)):
     # Wrap model construction in a graph to avoid polluting the global context
-    # with variables created for this model.
+    # with variables created for this model. Read the weights inside the same
+    # graph scope so Keras 3 variables created there stay accessible.
     with tf.Graph().as_default():
       model = model()
-  py_typecheck.check_type(model, model_types)
-  model_weights = ModelWeights.from_model(model)
+      py_typecheck.check_type(model, model_types)
+      model_weights = ModelWeights.from_model(model)
+  else:
+    py_typecheck.check_type(model, model_types)
+    model_weights = ModelWeights.from_model(model)
 
   def _variable_to_type(x: Any) -> federated_language.Type:
     # `FunctionalModel.initial_weights` may hold Python scalars. Use

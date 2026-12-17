@@ -32,15 +32,13 @@ KerasMetricFinalizer = Callable[[list[tf.Tensor]], Any]
 # TODO: b/197746608 - removes the code path that takes in a constructed Keras
 # metric, because reconstructing metric via `from_config` can cause problems.
 def create_keras_metric_finalizer(
-    metric: Union[
-        tf.keras.metrics.Metric, Callable[[], tf.keras.metrics.Metric]
-    ]
+    metric: Union[keras.metrics.Metric, Callable[[], keras.metrics.Metric]],
 ) -> KerasMetricFinalizer:
   """Creates a finalizer function for the given Keras metric.
 
   Args:
-    metric: An instance of `tf.keras.metrics.Metric` or a no-arg callable that
-      constructs a `tf.keras.metrics.Metric`.
+    metric: An instance of `keras.metrics.Metric` or a no-arg callable that
+      constructs a `keras.metrics.Metric`.
 
   Returns:
     A `tf.function` decorated callable that takes in the unfinalized metric
@@ -48,8 +46,8 @@ def create_keras_metric_finalizer(
     and returns the value of `keras_metric.result()`.
 
   Raises:
-    TypeError: If `metric` is not a `tf.keras.metrics.Metric` and not a no-arg
-      callable that returns a `tf.keras.metrics.Metric`.
+    TypeError: If `metric` is not a `keras.metrics.Metric` and not a no-arg
+      callable that returns a `keras.metrics.Metric`.
   """
 
   @tf.function
@@ -69,42 +67,41 @@ def create_keras_metric_finalizer(
           f'found a list of length {len(unfinalized_metric_values)}.'
       )
     for v, a in zip(keras_metric.variables, unfinalized_metric_values):
+      v_var = v.value if isinstance(v, keras.Variable) else v
       py_typecheck.check_type(a, tf.Tensor)
-      if v.shape != a.shape or v.dtype != a.dtype:
+      if v_var.shape != a.shape or v_var.dtype != a.dtype:
         raise ValueError(
             'The input to the finalizer should be a list of `tf.Tensor`s '
             f'matching the variables of the Keras metric {keras_metric.name}. '
-            f'Expected a `tf.Tensor` of shape {v.shape} and dtype {v.dtype!r}, '
-            f'found a `tf.Tensor` of shape {a.shape} and dtype {a.dtype!r}.'
+            f'Expected a `tf.Tensor` of shape {v_var.shape} and dtype '
+            f'{v_var.dtype!r}, found a `tf.Tensor` of shape {a.shape} and '
+            f'dtype {a.dtype!r}.'
         )
-      v.assign(a)
+      v_var.assign(a)
     return keras_metric.result()
 
   return finalizer
 
 
-def _check_keras_metric_config_constructable(metric: tf.keras.metrics.Metric):
+def _check_keras_metric_config_constructable(metric: keras.metrics.Metric):
   """Checks that a Keras metric is constructable from the `get_config()` method.
 
   Args:
-    metric: A single `tf.keras.metrics.Metric`.
+    metric: A single `keras.metrics.Metric`.
 
   Raises:
-    TypeError: If the metric is not an instance of `tf.keras.metrics.Metric`, if
+    TypeError: If the metric is not an instance of `keras.metrics.Metric`, if
     the metric is not constructable from the `get_config()` method.
   """
-  if not isinstance(metric, (tf.keras.metrics.Metric, keras.metrics.Metric)):
+  if not isinstance(metric, keras.metrics.Metric):
     raise TypeError(
-        f'Metric {type(metric)} is not a `tf.keras.metrics.Metric` '
+        f'Metric {type(metric)} is not a `keras.metrics.Metric` '
         'to be constructable from the `get_config()` method.'
     )
 
   metric_type_str = type(metric).__name__
 
-  if not (
-      hasattr(tf.keras.metrics, metric_type_str)
-      or hasattr(keras.metrics, metric_type_str)
-  ):
+  if not hasattr(keras.metrics, metric_type_str):
     _, init_fn = tf.__internal__.decorator.unwrap(metric.__init__)
     init_args = inspect.getfullargspec(init_fn).args
     init_args.remove('self')
@@ -120,7 +117,7 @@ def _check_keras_metric_config_constructable(metric: tf.keras.metrics.Metric):
           'Pass the metric constructor instead, or update the `get_config()` '
           'in the metric class to include these extra arguments.\n'
           'Example:\n'
-          'class CustomMetric(tf.keras.metrics.Metric):\n'
+          'class CustomMetric(keras.metrics.Metric):\n'
           '  def __init__(self, arg1):\n'
           '    self._arg1 = arg1\n\n'
           '  def get_config(self)\n'
@@ -131,44 +128,40 @@ def _check_keras_metric_config_constructable(metric: tf.keras.metrics.Metric):
 
 
 def create_keras_metric(
-    metric: Union[
-        tf.keras.metrics.Metric, Callable[[], tf.keras.metrics.Metric]
-    ]
-) -> tf.keras.metrics.Metric:
-  """Create a `tf.keras.metrics.Metric` from a `tf.keras.metrics.Metric`.
+    metric: Union[keras.metrics.Metric, Callable[[], keras.metrics.Metric]],
+) -> keras.metrics.Metric:
+  """Create a `keras.metrics.Metric` from a `keras.metrics.Metric`.
 
   So the `tf.Variable`s in the metric can get created in the right scope in TFF.
 
   Args:
-    metric: A single `tf.keras.metrics.Metric` or a no-arg callable that creates
-      a `tf.keras.metrics.Metric`.
+    metric: A single `keras.metrics.Metric` or a no-arg callable that creates a
+      `keras.metrics.Metric`.
 
   Returns:
-    A `tf.keras.metrics.Metric` object.
+    A `keras.metrics.Metric` object.
 
   Raises:
-    TypeError: If input metric is neither a `tf.keras.metrics.Metric` or a
-    no-arg callable that creates a `tf.keras.metrics.Metric`.
+    TypeError: If input metric is neither a `keras.metrics.Metric` or a
+    no-arg callable that creates a `keras.metrics.Metric`.
   """
   keras_metric = None
-  if isinstance(metric, (tf.keras.metrics.Metric, keras.metrics.Metric)):
-    _check_keras_metric_config_constructable(metric)  # pyrefly: ignore[bad-argument-type]
+  if isinstance(metric, keras.metrics.Metric):
+    _check_keras_metric_config_constructable(metric)
     keras_metric = type(metric).from_config(metric.get_config())  # type: ignore[attribute-error]
-  elif callable(metric):
+  elif callable(metric) and not isinstance(metric, tf.Module):
     keras_metric = metric()
-    if not isinstance(
-        keras_metric, (tf.keras.metrics.Metric, keras.metrics.Metric)
-    ):
+    if not isinstance(keras_metric, keras.metrics.Metric):
       raise TypeError(
-          'Expected input `metric` to be either a `tf.keras.metrics.Metric` '
-          'or a no-arg callable that creates a `tf.keras.metrics.Metric`, '
+          'Expected input `metric` to be either a `keras.metrics.Metric` '
+          'or a no-arg callable that creates a `keras.metrics.Metric`, '
           'found a callable that returns a '
           f'{py_typecheck.type_string(type(keras_metric))}.'
       )
   else:
     raise TypeError(
-        'Expected input `metric` to be either a `tf.keras.metrics.Metric` '
-        'or a no-arg callable that constructs a `tf.keras.metrics.Metric`, '
+        'Expected input `metric` to be either a `keras.metrics.Metric` '
+        'or a no-arg callable that constructs a `keras.metrics.Metric`, '
         f'found a non-callable {py_typecheck.type_string(type(metric))}.'
     )
   return keras_metric

@@ -412,7 +412,7 @@ class SecureSumThenFinalizeTest(parameterized.TestCase, tf.test.TestCase):
   def test_user_value_ranges_returns_correct_results(self):
     metric_finalizers = collections.OrderedDict(
         accuracy=keras_finalizer.create_keras_metric_finalizer(
-            tf.keras.metrics.SparseCategoricalAccuracy
+            keras.metrics.SparseCategoricalAccuracy
         ),
         custom_sum=keras_finalizer.create_keras_metric_finalizer(
             CustomSumMetric
@@ -593,14 +593,13 @@ class SecureSumThenFinalizeTest(parameterized.TestCase, tf.test.TestCase):
     )
 
   def test_user_value_ranges_fails_invalid_dtype(self):
-    class TestConcatMetric(tf.keras.metrics.Metric):
+
+    class TestConcatMetric(keras.metrics.Metric):
       """A custom metric that concatenates strings."""
 
       def __init__(self, name='custom_concat_metric'):
-        super().__init__(name=name, dtype=tf.string)
-        self._value = self.add_weight(
-            name='value', shape=(), initializer='zeros', dtype=tf.string
-        )
+        super().__init__(name=name)
+        self._value = tf.Variable('', name='value', dtype=tf.string)
 
       def update_state(self, value):
         self._value.assign(tf.concat([self._value, value], axis=0))
@@ -634,7 +633,7 @@ class SecureSumThenFinalizeTest(parameterized.TestCase, tf.test.TestCase):
   def test_user_value_ranges_fails_not_2_tuple(self):
     metric_finalizers = collections.OrderedDict(
         accuracy=keras_finalizer.create_keras_metric_finalizer(
-            tf.keras.metrics.SparseCategoricalAccuracy
+            keras.metrics.SparseCategoricalAccuracy
         )
     )
     with self.assertRaisesRegex(ValueError, 'must be defined as a 2-tuple'):

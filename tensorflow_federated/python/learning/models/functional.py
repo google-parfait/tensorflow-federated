@@ -25,15 +25,12 @@ import collections
 from collections.abc import Callable, Mapping, Sequence
 import inspect
 from typing import Any, Optional, TypeVar, Union
-import warnings
 
 import keras
 import numpy as np
 import tensorflow as tf
-import typing_extensions
 
 from tensorflow_federated.python.common_libs import py_typecheck
-from tensorflow_federated.python.core.environments.tensorflow_frontend import variable_utils
 from tensorflow_federated.python.learning.metrics import keras_utils
 from tensorflow_federated.python.learning.metrics import types
 
@@ -297,12 +294,12 @@ class FunctionalModel:
 
 
 class KerasFunctionalModelError(Exception):
-  """An error raised when a Keras FunctionalModel is used outside TFF."""
+  """An error raised when a Keras FunctionalModel cannot be constructed."""
 
 
 def _functional_model_from_keras_3(
     keras_model: keras.Model,
-    loss_fn: Union[keras.losses.Loss, tf.keras.losses.Loss, Callable[..., Any]],
+    loss_fn: Union[keras.losses.Loss, Callable[..., Any]],
     input_spec: Union[Sequence[Any], Mapping[str, Any]],
     metrics_constructor: Optional[
         Union[
@@ -346,280 +343,44 @@ def _functional_model_from_keras_3(
       tuple(v.numpy() for v in keras_model.non_trainable_variables),
   )
 
-  if initial_weights[1]:
-
-    @tf.function
-    def forward_pass_on_batch(
-        model_weights: ModelWeights, x: Any, training: bool = True
-    ) -> tuple[Any, tuple[Any, ...]]:
-      trainable, non_trainable = model_weights
-      outputs, updated_non_trainable = keras_model.stateless_call(
-          trainable, non_trainable, x, training=training
-      )
-      # `keras_model.stateless_call` returns a Python `list` of updated
-      # non-trainable tensors; convert to `tuple` so the returned structure
-      # matches `initial_weights[1]` inside `tf.data.Dataset.reduce` and
-      # `tf.while_loop` states.
-      return outputs, tuple(updated_non_trainable)
-
-    predict_on_batch_fn = None
-    forward_pass_on_batch_fn = forward_pass_on_batch
-  else:
-
-    @tf.function
-    def predict_on_batch(
-        model_weights: ModelWeights, x: Any, training: bool = True
-    ) -> Any:
-      trainable, non_trainable = model_weights
-      outputs, _ = keras_model.stateless_call(
-          trainable, non_trainable, x, training=training
-      )
-      return outputs
-
-    predict_on_batch_fn = predict_on_batch
-    forward_pass_on_batch_fn = None
-
-  def loss(
-      output: Any, label: Any, sample_weight: Optional[Any] = None
-  ) -> float:
-    return loss_fn(y_true=label, y_pred=output, sample_weight=sample_weight)
-
-  if metrics_constructor is not None:
-    metrics_fns = keras_utils.create_functional_metric_fns(metrics_constructor)
-  else:
-    metrics_fns = (
-        empty_metrics_state,
-        noop_update_metrics,
-        noop_finalize_metrics,
-    )
-
-  return FunctionalModel(
-      initial_weights=initial_weights,
-      predict_on_batch_fn=predict_on_batch_fn,
-      forward_pass_on_batch_fn=forward_pass_on_batch_fn,
-      loss_fn=loss,
-      metrics_fns=metrics_fns,
-      input_spec=input_spec,
-  )
-
-
-@typing_extensions.deprecated(
-    'Keras 2 (`tf.keras.Model`) support in `functional_model_from_keras` is '
-    'deprecated and slated for removal; pass a Keras 3 `keras.Model` instead.'
-)
-def _functional_model_from_keras_2(
-    keras_model: Union[tf.keras.Model, Callable[[], tf.keras.Model]],
-    loss_fn: Union[keras.losses.Loss, tf.keras.losses.Loss, Callable[..., Any]],
-    input_spec: Union[Sequence[Any], Mapping[str, Any]],
-    metrics_constructor: Optional[
-        Union[
-            keras_utils.MetricConstructor,
-            keras_utils.MetricsConstructor,
-            keras_utils.MetricConstructors,
-        ]
-    ] = None,
-    constructed_model: Optional[tf.keras.Model] = None,
-) -> FunctionalModel:
-  """Converts a Keras 2 `tf.keras.Model` to a `FunctionalModel`.
-
-  Deprecated: This helper is deprecated and slated for removal once all
-  `tf.keras` callers migrate to Keras 3 (`keras.Model`).
-
-  Args:
-    keras_model: A `tf.keras.Model` instance or a no-arg callable that returns a
-      `tf.keras.Model`.
-    loss_fn: A loss callable or `tf.keras.losses.Loss` instance.
-    input_spec: A structure of `tf.TensorSpec` defining the input to the model.
-    metrics_constructor: An optional metrics constructor compatible with
-      `tff.learning.metrics.create_functional_metric_fns`.
-    constructed_model: An optional pre-constructed `tf.keras.Model` instance
-      when `keras_model` is a callable, avoiding a second eager construction.
-
-  Returns:
-    A `tff.learning.models.FunctionalModel`.
-
-  Raises:
-    KerasFunctionalModelError: If the Keras model contains a batch normalization
-      layer, fails to clone, shares variables across layers, or is used outside
-      of a `tff.tensorflow.computation` decorated callable or a graph context.
-  """
-  # We're going to do something fancy here:
-  #
-  # 1. Get a copy of all the variables, in the order they are created during
-  #    model construction, when in a graph context.
-  # 2. Use this ordering to construct a type signature of the model weights in
-  #    such a way that we can inject TENSORS (those that are coming in as
-  #    arguments) in place of variable creation during a call to
-  #    `tf.keras.models.clone_model()`, which gives us a newly constructed Keras
-  #    model in the context we want.
-  # 3. Profit by having variableless graphs!
-  #
-  # **WARNING** Caveats:
-  #
-  # 1. This model _must_ be used inside a graph context (e.g. a
-  #    `tff.tensorflow.computation` decorated callable, aka a
-  #    `federated_language.Computation`). Keras appears to create extra
-  #    variables in the eager context that are not part of the user specified
-  #    model, and end up not being compatible.
-  #
-  # 2. We have found that this trick does NOT work with non-trainable variables
-  #    that are updated during training. Namely layers such as
-  #    BatchNormalization try to update means/variances during training and are
-  #    not compatible with this approach. We generally recommend
-  #    GroupNormalization in place of BatchNormalization at the current time.
-  #
-  # 3. This does not support multiple outputs with different loss functions, or
-  #    laywerise regularization losses TODO: b/156629927.
-  if isinstance(keras_model, tf.keras.Model):
-    for layer in keras_model.layers:
-      # There may be other layers that are problematic, at this time updating
-      # the mean/variance in batchnorm layer is the only known such instance.
-      if isinstance(layer, tf.keras.layers.BatchNormalization):
-        raise KerasFunctionalModelError(
-            'Keras model contains a batch normalization layer, which is '
-            'incompatible with `tff.learning.models.FunctionalModel`. Consider '
-            'using group normalization instead.'
-        )
-
-  # Clone the keras model inside a graph context so that we only get the
-  # variables for the layers (otherwise keras adds other non-user variables). We
-  # also setup ops to inject the current model weights, because the cloned model
-  # will be re-initialized from scratch.
-  with tf.Graph().as_default() as g:
-    with variable_utils.record_variable_creation_scope() as captured_variables:
-      if isinstance(keras_model, tf.keras.Model):
-        try:
-          cloned_model = tf.keras.models.clone_model(keras_model)
-        except RuntimeError as e:
-          raise KerasFunctionalModelError(
-              'Encountered a error converting the Keras model. Often this '
-              'occurs when the `tf.keras.Model` has a layer that receives '
-              'inputs from other layers directly (e.g. shared embeddings).'
-              'To avoid the problem, wrap the `tf.keras.Model` construction in '
-              'a no-arg callable (e.g. lambda) and pass that callable to '
-              '`functional_model_from_keras`'
-          ) from e
-        if len(cloned_model.variables) != len(keras_model.variables):
-          raise KerasFunctionalModelError(
-              'The input Keras model is likely sharing variables across layers '
-              'which is unsupported. Cloning the model will duplicate these '
-              'variables and result in unexpected training gradients.'
-          )
-      else:
-        cloned_model = keras_model()
-
-      # Ensure our cloned model has the same weights as the current model.
-      # We'll feed in the current model waits into the palceholders for
-      # assignmnet in a session below.
-      def assign_placeholder(v):
-        p = tf.compat.v1.placeholder(dtype=v.dtype, shape=v.shape)
-        return v.assign(p), p
-
-      assign_ops, placeholders = zip(*(
-          assign_placeholder(keras_utils.unwrap_keras_variable(v))
-          for v in cloned_model.variables
-      ))
-
-    captured_variables = tuple(
-        keras_utils.unwrap_keras_variable(v) for v in captured_variables
-    )
-    trainable_refs = tuple(
-        keras_utils.unwrap_keras_variable(v).ref()
-        for v in cloned_model.trainable_variables
-    )
-    non_trainable_refs = tuple(
-        keras_utils.unwrap_keras_variable(v).ref()
-        for v in cloned_model.non_trainable_variables
-    )
-    trainable_variables = tuple(
-        v for v in captured_variables if v.ref() in trainable_refs
-    )
-    non_trainable_variables = tuple(
-        v for v in captured_variables if v.ref() in non_trainable_refs
-    )
-
-  # Here we get the initial weights from the incoming keras model in the order
-  # they are constructed; and also ensure that the values are set to the
-  # incoming model weights rather than their fresh initialization.
-  if isinstance(keras_model, tf.keras.Model):
-    model_for_variables = keras_model
-  elif constructed_model is not None:
-    model_for_variables = constructed_model
-  else:
-    model_for_variables = keras_model()
-  current_model_weights = tf.nest.map_structure(
-      lambda v: tf.identity(v).numpy(), model_for_variables.variables
-  )
-
-  with tf.compat.v1.Session(graph=g) as sess:
-    sess.run(tf.compat.v1.initializers.variables(captured_variables))
-    sess.run(
-        fetches=assign_ops,
-        feed_dict=dict(zip(placeholders, current_model_weights)),
-    )
-    initial_weights = sess.run(
-        fetches=(trainable_variables, non_trainable_variables)
-    )
-
   @tf.function
   def predict_on_batch(
       model_weights: ModelWeights, x: Any, training: bool = True
   ) -> Any:
-    with tf.init_scope():
-      if tf.executing_eagerly():
-        raise KerasFunctionalModelError(
-            '`tf.keras.Model` used as a `FunctionalModel` is only usable inside'
-            ' a `tff.tensorflow.computation` decorated callable or a graph'
-            ' context.'
-        )
-    # Make a copy of the weights container; can't mutate Python containers
-    # inside a tf.function.
-    trainable, non_trainable = (list(w) for w in model_weights)
+    trainable, non_trainable = model_weights
+    outputs, _ = keras_model.stateless_call(
+        trainable, non_trainable, x, training=training
+    )
+    return outputs
 
-    # Here were intercept variable creation requests during the
-    # `tf.keras.models.clone_model()` call.
-    #
-    # Instead of forwarding the variable request to TF core and getting a
-    # `tf.Variable` back, we skip that and return only the `tf.Tensor` that
-    # corresponds to the `tf.Variable` recreation request (avoiding any variable
-    # creation). This works because TF operations that accept `tf.Variable`
-    # inputs automatically call `variable.read_value()` and then operate on that
-    # resulting tensor. We're relying on shortcutting that and providing the
-    # tensor straight away.
-    #
-    # For example, `tf.matmul` doesn't notice its input is `tf.Variable` or
-    # `tf.Tensor`:
-    #
-    #   v = tf.Variable([[1], [2], [3]])
-    #   tf.matmul(v, [[4, 5, 6]])
-    #
-    #   and
-    #
-    #   v = tf.constant([[1], [2], [3]])
-    #   tf.matmul(v, [[4, 5, 6]])
-    #
-    #   both result in:
-    #
-    #   <tf.Tensor: shape=(3, 3), dtype=int32, numpy=
-    #   array([[ 4,  5,  6],
-    #          [ 8, 10, 12],
-    #          [12, 15, 18]], dtype=int32)>
-    def swap_tensor_parameter_for_variable(_, **kwargs):
-      if kwargs.get('trainable', True):
-        return trainable.pop(0)
-      else:
-        return non_trainable.pop(0)
+  @tf.function
+  def forward_pass_on_batch(
+      model_weights: ModelWeights, x: Any, training: bool = True
+  ) -> tuple[Any, tuple[Any, ...]]:
+    trainable, non_trainable = model_weights
+    outputs, updated_non_trainable = keras_model.stateless_call(
+        trainable, non_trainable, x, training=training
+    )
+    # `keras_model.stateless_call` returns a Python `list` of updated
+    # non-trainable tensors; convert to `tuple` so the returned structure
+    # matches `initial_weights[1]` inside `tf.data.Dataset.reduce` and
+    # `tf.while_loop` states.
+    return outputs, tuple(updated_non_trainable)
 
-    with tf.variable_creator_scope(swap_tensor_parameter_for_variable):
-      if isinstance(keras_model, tf.keras.Model):
-        variableless_model = tf.keras.models.clone_model(keras_model)
-      else:
-        variableless_model = keras_model()
-    return variableless_model(x, training=training)
+  loss_fn_signature = inspect.signature(loss_fn)
+  loss_accepts_sample_weight = (
+      'sample_weight' in loss_fn_signature.parameters
+      or any(
+          p.kind == inspect.Parameter.VAR_KEYWORD
+          for p in loss_fn_signature.parameters.values()
+      )
+  )
 
   def loss(
       output: Any, label: Any, sample_weight: Optional[Any] = None
   ) -> float:
+    if sample_weight is None and not loss_accepts_sample_weight:
+      return loss_fn(y_true=label, y_pred=output)
     return loss_fn(y_true=label, y_pred=output, sample_weight=sample_weight)
 
   if metrics_constructor is not None:
@@ -634,6 +395,9 @@ def _functional_model_from_keras_2(
   return FunctionalModel(
       initial_weights=initial_weights,
       predict_on_batch_fn=predict_on_batch,
+      forward_pass_on_batch_fn=(
+          forward_pass_on_batch if initial_weights[1] else None
+      ),
       loss_fn=loss,
       metrics_fns=metrics_fns,
       input_spec=input_spec,
@@ -641,12 +405,8 @@ def _functional_model_from_keras_2(
 
 
 def functional_model_from_keras(
-    keras_model: Union[
-        keras.Model,
-        tf.keras.Model,
-        Callable[[], Union[keras.Model, tf.keras.Model]],
-    ],
-    loss_fn: Union[keras.losses.Loss, tf.keras.losses.Loss, Callable[..., Any]],
+    keras_model: keras.Model,
+    loss_fn: Union[keras.losses.Loss, Callable[..., Any]],
     input_spec: Union[Sequence[Any], Mapping[str, Any]],
     metrics_constructor: Optional[
         Union[
@@ -656,19 +416,7 @@ def functional_model_from_keras(
         ]
     ] = None,
 ) -> FunctionalModel:
-  """Converts a `keras.Model` or `tf.keras.Model` to a `FunctionalModel`.
-
-  When `keras_model` is a Keras 3 `keras.Model` (or a callable returning one),
-  the returned `FunctionalModel` executes forward passes statelessly via
-  `keras_model.stateless_call`, supports shared layers, and can be invoked in
-  both eager and graph contexts (provided the model was converted in an eager
-  context).
-
-  When `keras_model` is a legacy Keras 2 `tf.keras.Model` (or a callable
-  returning one), support is deprecated and slated for removal. The returned
-  `FunctionalModel` must only be used in a graph context (for example inside a
-  `tff.tensorflow.computation` decorated callable) and does not support shared
-  variables across layers unless a model-constructing callable is passed.
+  """Converts a `keras.Model` to a `tff.learning.models.FunctionalModel`.
 
   NOTE: This method only supports models where calling that model with
   `training=True` and `training=False` produce the same graph. Keras layers
@@ -676,86 +424,49 @@ def functional_model_from_keras(
   state when `training=True` which is not supported.
 
   This method doesn't support loss functions scaled by sample weights at the
-  current state. Keras models with non-`None` sample weights will fail because
+  current state. Keras models with non-None sample weights will fail because
   sample weights aren't supported in model serialization and deserialization.
 
   Args:
-    keras_model: A `keras.Model` or `tf.keras.Model` object (or a no-arg
-      callable returning one), which should be uncompiled. If compiled, the
+    keras_model: A `keras.Model` object, should be uncompiled. If compiled, the
       metrics, optimizer, and loss function will be ignored. Note: models that
-      have multiple outputs will send all outputs to the `loss_fn`. Support for
-      `tf.keras.Model` is deprecated.
-    loss_fn: A `keras.losses.Loss`, `tf.keras.losses.Loss`, or loss callable.
+      have multiple outputs will send all outputs to the `loss_fn`.
+    loss_fn: A `keras.losses.Loss` object or callable.
     input_spec: A structure of `tf.TensorSpec` defining the input to the model.
-    metrics_constructor: An optional callable or `OrderedDict` compatible with
+    metrics_constructor: An optional metrics constructor compatible with
       `tff.learning.metrics.create_functional_metric_fns`.
 
   Returns:
     A `tff.learning.models.FunctionalModel`.
 
   Raises:
-    ValueError: If `keras_model` is not a `keras.Model`, `tf.keras.Model`, or a
-      no-arg callable returning one.
+    ValueError: If `keras_model` is not a `keras.Model`, or if `loss_fn` is not
+      a `keras.losses.Loss` or callable.
     KerasFunctionalModelError: If the Keras model contains a batch normalization
-      layer, a Keras 3 model is converted outside an eager execution context,
-      a Keras 2 model fails to clone, shares variables across layers, or is used
-      outside a graph context, or `loss_fn` has non-`None` default sample
-      weights.
+      layer, is converted outside an eager execution context, or has a loss
+      function with non-None sample weights.
   """
-  # TODO: b/269671316 - more work needed to support non-None sample_weight
-  # during model serialization and deserialization.
-  keras_sample_weight = (
-      inspect.signature(loss_fn).parameters['sample_weight'].default
-  )
-  if keras_sample_weight is not None:
+  if not isinstance(loss_fn, keras.losses.Loss) and (
+      isinstance(loss_fn, tf.keras.losses.Loss) or not callable(loss_fn)
+  ):
+    raise ValueError(
+        'Expected `loss_fn` to be a `keras.losses.Loss` or callable, '
+        f'found {type(loss_fn)}.'
+    )
+  loss_fn_signature = inspect.signature(loss_fn)
+  if (
+      'sample_weight' in loss_fn_signature.parameters
+      and loss_fn_signature.parameters['sample_weight'].default is not None
+  ):
     raise KerasFunctionalModelError(
         'Received a non-None model_weight. Non-None model_weight is not'
         'supported in the current model serialization and deserialization.'
     )
 
-  if isinstance(keras_model, keras.Model):
-    return _functional_model_from_keras_3(
-        keras_model, loss_fn, input_spec, metrics_constructor
-    )
-  elif isinstance(keras_model, tf.keras.Model):
-    warnings.warn(
-        'Keras 2 (`tf.keras.Model`) support in `functional_model_from_keras`'
-        ' is deprecated and slated for removal; pass a Keras 3 `keras.Model`'
-        ' instead.',
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return _functional_model_from_keras_2(
-        keras_model, loss_fn, input_spec, metrics_constructor
-    )
-  elif callable(keras_model):
-    constructed_model = keras_model()
-    if isinstance(constructed_model, keras.Model):
-      return _functional_model_from_keras_3(
-          constructed_model, loss_fn, input_spec, metrics_constructor
-      )
-    elif isinstance(constructed_model, tf.keras.Model):
-      warnings.warn(
-          'Keras 2 (`tf.keras.Model`) support in `functional_model_from_keras`'
-          ' is deprecated and slated for removal; pass a Keras 3 `keras.Model`'
-          ' instead.',
-          DeprecationWarning,
-          stacklevel=2,
-      )
-      return _functional_model_from_keras_2(
-          keras_model,
-          loss_fn,
-          input_spec,
-          metrics_constructor,
-          constructed_model=constructed_model,
-      )
-    else:
-      raise ValueError(
-          '`keras_model` must be a `keras.Model` or a no-arg '
-          'callable that returns a `keras.Model`.'
-      )
-  else:
+  if not isinstance(keras_model, keras.Model):
     raise ValueError(
-        '`keras_model` must be a `keras.Model` or a no-arg '
-        'callable that returns a `keras.Model`.'
+        f'`keras_model` must be a `keras.Model`, found {type(keras_model)}.'
     )
+  return _functional_model_from_keras_3(
+      keras_model, loss_fn, input_spec, metrics_constructor
+  )

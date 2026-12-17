@@ -25,13 +25,151 @@ from tensorflow_federated.python.learning.models import model_weights
 from tensorflow_federated.python.learning.models import test_models
 
 
+def _create_test_keras_model() -> keras.Model:
+  return keras.Sequential([
+      keras.layers.InputLayer(shape=[3]),
+      keras.layers.Dense(1),
+  ])
+
+
 class WeightsTypeFromModelTest(absltest.TestCase):
 
   def test_fails_not_callable_or_model(self):
+    class _CallableModule(tf.Module):
+
+      def __call__(self):
+        raise AssertionError('Should not be invoked.')
+
     with self.assertRaises(TypeError):
       model_weights.weights_type_from_model(0)
     with self.assertRaises(TypeError):
       model_weights.weights_type_from_model(lambda: 0)
+    with self.assertRaises(TypeError):
+      model_weights.weights_type_from_model(_CallableModule())
+    if not issubclass(tf.keras.Model, keras.Model):
+      tf_keras_model = tf.keras.Sequential([
+          tf.keras.layers.InputLayer(input_shape=[3]),
+          tf.keras.layers.Dense(1),
+      ])
+      with self.assertRaises(TypeError):
+        model_weights.weights_type_from_model(tf_keras_model)
+      with self.assertRaises(TypeError):
+        model_weights.weights_type_from_model(lambda: tf_keras_model)
+
+  def test_returns_model_weights_for_functional_model_callable(self):
+    weights_type = model_weights.weights_type_from_model(
+        lambda: test_models.build_functional_linear_regression(feature_dim=3)
+    )
+    self.assertEqual(
+        federated_language.StructWithPythonType(
+            [
+                (
+                    'trainable',
+                    federated_language.StructWithPythonType(
+                        [
+                            federated_language.TensorType(np.float32, [3, 1]),
+                            federated_language.TensorType(np.float32, [1]),
+                        ],
+                        tuple,
+                    ),
+                ),
+                (
+                    'non_trainable',
+                    federated_language.StructWithPythonType([], tuple),
+                ),
+            ],
+            model_weights.ModelWeights,
+        ),
+        weights_type,
+    )
+
+  def test_returns_model_weights_for_keras_callable_with_non_trainable(self):
+    def _create_model_with_non_trainable():
+      frozen_dense = keras.layers.Dense(1, use_bias=False, trainable=False)
+      return keras.Sequential([
+          keras.layers.InputLayer(shape=[3]),
+          keras.layers.Dropout(0.5, seed=42),
+          frozen_dense,
+      ])
+
+    weights_type = model_weights.weights_type_from_model(
+        _create_model_with_non_trainable
+    )
+    self.assertEqual(
+        federated_language.StructWithPythonType(
+            [
+                (
+                    'trainable',
+                    federated_language.StructWithPythonType([], list),
+                ),
+                (
+                    'non_trainable',
+                    federated_language.StructWithPythonType(
+                        [
+                            federated_language.TensorType(np.int64, [2]),
+                            federated_language.TensorType(np.float32, [3, 1]),
+                        ],
+                        list,
+                    ),
+                ),
+            ],
+            model_weights.ModelWeights,
+        ),
+        weights_type,
+    )
+
+  def test_returns_model_weights_for_keras_model(self):
+    model = _create_test_keras_model()
+    weights_type = model_weights.weights_type_from_model(model)
+    self.assertEqual(
+        federated_language.StructWithPythonType(
+            [
+                (
+                    'trainable',
+                    federated_language.StructWithPythonType(
+                        [
+                            federated_language.TensorType(np.float32, [3, 1]),
+                            federated_language.TensorType(np.float32, [1]),
+                        ],
+                        list,
+                    ),
+                ),
+                (
+                    'non_trainable',
+                    federated_language.StructWithPythonType([], list),
+                ),
+            ],
+            model_weights.ModelWeights,
+        ),
+        weights_type,
+    )
+
+  def test_returns_model_weights_for_keras_model_callable(self):
+    weights_type = model_weights.weights_type_from_model(
+        _create_test_keras_model
+    )
+    self.assertEqual(
+        federated_language.StructWithPythonType(
+            [
+                (
+                    'trainable',
+                    federated_language.StructWithPythonType(
+                        [
+                            federated_language.TensorType(np.float32, [3, 1]),
+                            federated_language.TensorType(np.float32, [1]),
+                        ],
+                        list,
+                    ),
+                ),
+                (
+                    'non_trainable',
+                    federated_language.StructWithPythonType([], list),
+                ),
+            ],
+            model_weights.ModelWeights,
+        ),
+        weights_type,
+    )
 
   def test_returns_model_weights_for_functional_model(self):
     model = test_models.build_functional_linear_regression(feature_dim=3)
@@ -130,15 +268,72 @@ class WeightsTypeFromModelTest(absltest.TestCase):
 
 class FromModelTest(parameterized.TestCase, tf.test.TestCase):
 
-  @parameterized.parameters((tf.keras), (keras))
-  def test_returns_model_weights_for_keras(self, keras_module):
-    keras_model = keras_module.Sequential(
-        [keras_module.layers.Dense(1, input_shape=(5,), use_bias=False)]
+  def test_returns_model_weights_for_keras(self):
+    keras_model = keras.Sequential(
+        [keras.layers.Dense(1, input_shape=(5,), use_bias=False)]
     )
     weights = model_weights.ModelWeights.from_model(keras_model)
     self.assertIsInstance(weights, model_weights.ModelWeights)
     self.assertLen(weights.trainable, 1)
     self.assertEmpty(weights.non_trainable)
+
+  def test_returns_detached_tensors_with_non_trainable_variables(self):
+    frozen_dense = keras.layers.Dense(
+        1, use_bias=False, trainable=False, kernel_initializer='ones'
+    )
+    keras_model = keras.Sequential([
+        keras.layers.InputLayer(shape=[3]),
+        keras.layers.Dense(2, use_bias=False, kernel_initializer='zeros'),
+        frozen_dense,
+    ])
+    weights = model_weights.ModelWeights.from_model(keras_model)
+    self.assertIsInstance(weights.trainable[0], tf.Tensor)
+    self.assertIsInstance(weights.non_trainable[0], tf.Tensor)
+    keras_model.trainable_variables[0].assign(tf.ones([3, 2]))
+    keras_model.non_trainable_variables[0].assign(tf.zeros([2, 1]))
+    self.assertAllClose(weights.trainable[0], np.zeros([3, 2]))
+    self.assertAllClose(weights.non_trainable[0], np.ones([2, 1]))
+
+  def test_returns_unwrapped_variables_inside_tf_function(self):
+    frozen_dense = keras.layers.Dense(
+        1, use_bias=False, trainable=False, kernel_initializer='ones'
+    )
+    keras_model = keras.Sequential([
+        keras.layers.InputLayer(shape=[3]),
+        keras.layers.Dense(2, use_bias=False, kernel_initializer='zeros'),
+        frozen_dense,
+    ])
+    captured = {}
+
+    @tf.function
+    def _extract():
+      weights = model_weights.ModelWeights.from_model(keras_model)
+      captured['trainable'] = weights.trainable
+      captured['non_trainable'] = weights.non_trainable
+      return weights.trainable[0], weights.non_trainable[0]
+
+    trainable_val, non_trainable_val = _extract()
+    self.assertIsInstance(captured['trainable'][0], tf.Variable)
+    self.assertIsInstance(captured['non_trainable'][0], tf.Variable)
+    self.assertAllClose(trainable_val, np.zeros([3, 2]))
+    self.assertAllClose(non_trainable_val, np.ones([2, 1]))
+
+  @parameterized.named_parameters(
+      ('int', 0),
+      ('callable_factory', _create_test_keras_model),
+  )
+  def test_rejects_non_model_inputs(self, invalid_model):
+    with self.assertRaises(TypeError):
+      model_weights.ModelWeights.from_model(invalid_model)
+
+  def test_rejects_tf_keras_model(self):
+    if issubclass(tf.keras.Model, keras.Model):
+      self.skipTest('`tf.keras` re-exports Keras 3 in this environment.')
+    tf_keras_model = tf.keras.Sequential(
+        [tf.keras.layers.Dense(1, input_shape=(5,), use_bias=False)]
+    )
+    with self.assertRaises(TypeError):
+      model_weights.ModelWeights.from_model(tf_keras_model)
 
   def test_returns_model_weights_for_functional_model(self):
     model = test_models.build_functional_linear_regression(feature_dim=3)
@@ -155,19 +350,30 @@ class FromModelTest(parameterized.TestCase, tf.test.TestCase):
 
 class AssignWeightsToTest(parameterized.TestCase, tf.test.TestCase):
 
-  @parameterized.parameters((tf.keras), (keras))
-  def test_weights_to_keras_model(self, keras_module):
-    keras_model = keras_module.Sequential([
-        keras_module.layers.InputLayer(input_shape=[5]),
-        keras_module.layers.Dense(
-            units=1, use_bias=False, kernel_initializer='zeros'
-        ),
+  def test_weights_to_keras_model(self):
+    keras_model = keras.Sequential([
+        keras.layers.InputLayer(shape=[5]),
+        keras.layers.Dense(units=1, use_bias=False, kernel_initializer='zeros'),
     ])
     self.assertAllEqual(keras_model.trainable_weights, [tf.zeros([5, 1])])
     model_weights.ModelWeights(
         trainable=(tf.ones([5, 1]),), non_trainable=()
     ).assign_weights_to(keras_model)
     self.assertAllEqual(keras_model.trainable_weights, [tf.ones([5, 1])])
+
+  def test_rejects_tf_keras_model(self):
+    if issubclass(tf.keras.Model, keras.Model):
+      self.skipTest('`tf.keras` re-exports Keras 3 in this environment.')
+    tf_keras_model = tf.keras.Sequential([
+        tf.keras.layers.InputLayer(input_shape=[5]),
+        tf.keras.layers.Dense(
+            units=1, use_bias=False, kernel_initializer='zeros'
+        ),
+    ])
+    with self.assertRaises(TypeError):
+      model_weights.ModelWeights(
+          trainable=(tf.ones([5, 1]),), non_trainable=()
+      ).assign_weights_to(tf_keras_model)
 
   def test_weights_to_keras_3_model_with_dropout_and_non_trainable_weights(
       self,
@@ -205,8 +411,8 @@ class AssignWeightsToTest(parameterized.TestCase, tf.test.TestCase):
         keras_model.non_trainable_weights[0].numpy(), updated_kernel
     )
 
-    # Also verify compatibility with legacy `VariableModel` weights that exclude
-    # `SeedGenerator` states.
+    # Also verify compatibility with weights matching `non_trainable_weights`
+    # that exclude `SeedGenerator` states.
     scaled_kernel = np.full([feature_dim, 1], 3.0, dtype=np.float32)
     model_weights.ModelWeights(
         trainable=(),
@@ -215,6 +421,52 @@ class AssignWeightsToTest(parameterized.TestCase, tf.test.TestCase):
     self.assertAllClose(
         keras_model.non_trainable_weights[0].numpy(), scaled_kernel
     )
+
+  def test_weights_to_dropout_only_model_with_empty_non_trainable(self):
+    keras_model = keras.Sequential([
+        keras.layers.InputLayer(shape=[4]),
+        keras.layers.Dropout(0.5, seed=42),
+        keras.layers.Dense(1, use_bias=False, kernel_initializer='zeros'),
+    ])
+    self.assertLen(keras_model.non_trainable_variables, 1)
+    self.assertEmpty(keras_model.non_trainable_weights)
+    model_weights.ModelWeights(
+        trainable=(tf.ones([4, 1]),), non_trainable=()
+    ).assign_weights_to(keras_model)
+    self.assertAllEqual(keras_model.trainable_weights, [tf.ones([4, 1])])
+
+  def test_raises_on_trainable_length_mismatch(self):
+    keras_model = keras.Sequential([
+        keras.layers.InputLayer(shape=[5]),
+        keras.layers.Dense(units=1, use_bias=False),
+    ])
+    with self.assertRaises(ValueError):
+      model_weights.ModelWeights(
+          trainable=(), non_trainable=()
+      ).assign_weights_to(keras_model)
+
+  def test_raises_on_non_trainable_length_mismatch(self):
+    keras_model = keras.Sequential([
+        keras.layers.InputLayer(shape=[5]),
+        keras.layers.Dense(units=1, use_bias=False, trainable=False),
+    ])
+    with self.assertRaises(ValueError):
+      model_weights.ModelWeights(
+          trainable=(),
+          non_trainable=(tf.ones([5, 1]), tf.ones([5, 1])),
+      ).assign_weights_to(keras_model)
+
+  def test_rejects_non_keras_model(self):
+    weights = model_weights.ModelWeights(
+        trainable=(tf.ones([3, 1]), tf.ones([1])), non_trainable=()
+    )
+    functional_model = test_models.build_functional_linear_regression(
+        feature_dim=3
+    )
+    with self.assertRaises(TypeError):
+      weights.assign_weights_to(functional_model)
+    with self.assertRaises(TypeError):
+      weights.assign_weights_to(0)
 
 
 class ConvertVariablesToArraysTest(tf.test.TestCase):

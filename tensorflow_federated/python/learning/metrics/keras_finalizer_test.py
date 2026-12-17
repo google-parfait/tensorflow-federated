@@ -14,6 +14,7 @@
 
 from absl.testing import parameterized
 import federated_language
+import keras
 import numpy as np
 import tensorflow as tf
 
@@ -35,7 +36,7 @@ def wrap_tf_function_in_tff_tf_computation(metric, unfinalized_metric_type):
   return finalizer_computation
 
 
-class CustomMeanMetric(tf.keras.metrics.Mean):
+class CustomMeanMetric(keras.metrics.Mean):
   """A custom metric whose result is total/(count + initial_count)."""
 
   def __init__(
@@ -51,7 +52,7 @@ class CustomMeanMetric(tf.keras.metrics.Mean):
     return config
 
 
-class CustomSumMetric(tf.keras.metrics.Sum):
+class CustomSumMetric(keras.metrics.Sum):
   """A custom metric whose result is total + extra scalar and vector values."""
 
   def __init__(
@@ -81,8 +82,8 @@ class CustomSumMetric(tf.keras.metrics.Sum):
     return config
 
 
-class CustomCounter(tf.keras.metrics.Sum):
-  """A custom `tf.keras.metrics.Metric` with extra arguments in `__init__`."""
+class CustomCounter(keras.metrics.Sum):
+  """A custom `keras.metrics.Metric` with extra arguments in `__init__`."""
 
   def __init__(self, name='new_metric', arg1=0, dtype=tf.int64):
     super().__init__(name, dtype)
@@ -92,12 +93,54 @@ class CustomCounter(tf.keras.metrics.Sum):
     return super().update_state(1, sample_weight)
 
 
+class ScaledMeanMetric(keras.metrics.Mean):
+  """A custom `keras.metrics.Metric` whose `result()` depends on config."""
+
+  def __init__(self, scale=1.0, name='scaled_mean', dtype=None):
+    super().__init__(name=name, dtype=dtype)
+    self._scale = scale
+
+  def result(self):
+    return super().result() * self._scale
+
+  def get_config(self):
+    config = super().get_config()
+    config['scale'] = self._scale
+    return config
+
+
+class RawTfVariableMetric(keras.metrics.Metric):
+  """A `keras.metrics.Metric` exposing a raw `tf.Variable` in `variables`."""
+
+  def __init__(self, name='raw_tf_var_metric', dtype=None):
+    super().__init__(name=name, dtype=dtype)
+    self._raw_var = tf.Variable(0.0, dtype=tf.float32)
+
+  @property
+  def variables(self):
+    return [self._raw_var]
+
+  def update_state(self, y_true, y_pred, sample_weight=None):
+    del y_true, sample_weight  # Unused.
+    self._raw_var.assign_add(tf.reduce_sum(tf.cast(y_pred, tf.float32)))
+
+  def result(self):
+    return self._raw_var.read_value()
+
+
+class CallableTfModule(tf.Module):
+  """A callable `tf.Module` that is not a `keras.metrics.Metric`."""
+
+  def __call__(self):
+    return keras.metrics.SparseCategoricalAccuracy()
+
+
 class FinalizerTest(parameterized.TestCase, tf.test.TestCase):
 
   @parameterized.named_parameters(
-      ('keras_metric', tf.keras.metrics.SparseCategoricalAccuracy()),
+      ('keras_metric', keras.metrics.SparseCategoricalAccuracy()),
       ('custom_keras_metric', CustomMeanMetric(initial_count=0.0)),
-      ('keras_metric_constructor', tf.keras.metrics.SparseCategoricalAccuracy),
+      ('keras_metric_constructor', keras.metrics.SparseCategoricalAccuracy),
   )
   def test_keras_metric_finalizer_returns_correct_result(self, metric):
     # The unfinalized accuracy contains two tensors `total` and `count`.
@@ -114,6 +157,51 @@ class FinalizerTest(parameterized.TestCase, tf.test.TestCase):
         finalized_accuracy,
         unfinalized_accuracy[0] / unfinalized_accuracy[1],
     )
+
+  def test_keras_metric_finalizer_preserves_non_default_config(self):
+    metric = ScaledMeanMetric(scale=3.0)
+    unfinalized_values = [tf.constant(4.0), tf.constant(2.0)]
+    unfinalized_type = federated_language.StructWithPythonType(
+        [np.float32, np.float32], list
+    )
+    finalizer_computation = wrap_tf_function_in_tff_tf_computation(
+        metric, unfinalized_type
+    )
+    self.assertEqual(finalizer_computation(unfinalized_values), 6.0)
+
+  def test_keras_metric_finalizer_supports_raw_tf_variable(self):
+    metric = RawTfVariableMetric()
+    unfinalized_values = [tf.constant(5.0)]
+    unfinalized_type = federated_language.StructWithPythonType(
+        [np.float32], list
+    )
+    finalizer_computation = wrap_tf_function_in_tff_tf_computation(
+        metric, unfinalized_type
+    )
+    self.assertEqual(finalizer_computation(unfinalized_values), 5.0)
+
+  def test_create_keras_metric_from_instance_preserves_config(self):
+    original = keras.metrics.Precision(thresholds=0.75)
+    original.update_state(tf.constant([1, 0]), tf.constant([0.8, 0.2]))
+    recreated = keras_finalizer.create_keras_metric(original)
+    self.assertIsNot(recreated, original)
+    self.assertEqual(recreated.get_config(), original.get_config())
+    self.assertAllEqual(
+        [v.numpy() for v in recreated.variables],
+        [np.zeros_like(v.numpy()) for v in original.variables],
+    )
+
+  def test_create_keras_metric_from_lambda_factory(self):
+    metric = keras_finalizer.create_keras_metric(lambda: CustomCounter(arg1=1))
+    self.assertIsInstance(metric, CustomCounter)
+
+  def test_create_keras_metric_rejects_callable_returning_non_metric(self):
+    with self.assertRaisesRegex(TypeError, 'found a callable'):
+      keras_finalizer.create_keras_metric(lambda: 42)
+
+  def test_create_keras_metric_rejects_callable_tf_module(self):
+    with self.assertRaisesRegex(TypeError, 'found a non-callable'):
+      keras_finalizer.create_keras_metric(CallableTfModule())
 
   @parameterized.named_parameters(
       (
@@ -155,7 +243,7 @@ class FinalizerTest(parameterized.TestCase, tf.test.TestCase):
       ('tensor', tf.constant(1.0), 'found a non-callable'),
       (
           'loss_constructor',
-          tf.keras.losses.MeanSquaredError,
+          keras.losses.MeanSquaredError,
           'found a callable',
       ),  # go/pyformat-break
       (
@@ -167,6 +255,27 @@ class FinalizerTest(parameterized.TestCase, tf.test.TestCase):
   def test_create_keras_metric_finalizer_fails_with_invalid_input(
       self, invalid_metric, error_message
   ):
+    unused_type = [tf.TensorSpec(shape=[], dtype=tf.float32)]
+    with self.assertRaisesRegex(TypeError, error_message):
+      wrap_tf_function_in_tff_tf_computation(invalid_metric, unused_type)
+
+  @parameterized.named_parameters(
+      (
+          'tf_keras_metric',
+          tf.keras.metrics.SparseCategoricalAccuracy(),
+          'found a non-callable',
+      ),
+      (
+          'tf_keras_metric_constructor',
+          tf.keras.metrics.SparseCategoricalAccuracy,
+          'found a callable',
+      ),
+  )
+  def test_create_keras_metric_finalizer_rejects_tf_keras_metric(
+      self, invalid_metric, error_message
+  ):
+    if issubclass(tf.keras.metrics.Metric, keras.metrics.Metric):
+      self.skipTest('`tf.keras` re-exports Keras 3 in this environment.')
     unused_type = [tf.TensorSpec(shape=[], dtype=tf.float32)]
     with self.assertRaisesRegex(TypeError, error_message):
       wrap_tf_function_in_tff_tf_computation(invalid_metric, unused_type)
@@ -208,7 +317,7 @@ class FinalizerTest(parameterized.TestCase, tf.test.TestCase):
   ):
     # The expected unfinalized metric values for `SparseCategoricalAccuracy` is
     # a list of two `tf.Tensor`s and each has shape () and dtype tf.float32.
-    metric = tf.keras.metrics.SparseCategoricalAccuracy()
+    metric = keras.metrics.SparseCategoricalAccuracy()
     with self.assertRaisesRegex(error_type, error_message):
       wrap_tf_function_in_tff_tf_computation(
           metric,
