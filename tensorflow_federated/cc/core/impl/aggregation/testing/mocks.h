@@ -28,7 +28,6 @@
 #include "tensorflow_federated/cc/core/impl/aggregation/core/tensor.h"
 #include "tensorflow_federated/cc/core/impl/aggregation/protocol/checkpoint_builder.h"
 #include "tensorflow_federated/cc/core/impl/aggregation/protocol/checkpoint_parser.h"
-#include "tensorflow_federated/cc/core/impl/aggregation/protocol/resource_resolver.h"
 
 namespace tensorflow_federated::aggregation {
 
@@ -55,12 +54,6 @@ class MockCheckpointBuilderFactory : public CheckpointBuilderFactory {
  public:
   MOCK_METHOD(std::unique_ptr<CheckpointBuilder>, Create, (),
               (const, override));
-};
-
-class MockResourceResolver : public ResourceResolver {
- public:
-  MOCK_METHOD(absl::StatusOr<absl::Cord>, RetrieveResource,
-              (int64_t client_id, const std::string& uri), (override));
 };
 
 }  // namespace tensorflow_federated::aggregation

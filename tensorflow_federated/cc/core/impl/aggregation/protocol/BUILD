@@ -24,21 +24,6 @@ package(
 )
 
 proto_library(
-    name = "aggregation_protocol_messages_proto",
-    srcs = ["aggregation_protocol_messages.proto"],
-)
-
-cc_proto_library(
-    name = "aggregation_protocol_messages_cc_proto",
-    deps = [":aggregation_protocol_messages_proto"],
-)
-
-py_proto_library(
-    name = "aggregation_protocol_messages_py_pb2",
-    deps = [":aggregation_protocol_messages_proto"],
-)
-
-proto_library(
     name = "configuration_proto",
     srcs = ["configuration.proto"],
     deps = ["//tensorflow_federated/cc/core/impl/aggregation/core:tensor_proto"],
@@ -63,26 +48,6 @@ cc_proto_library(
 py_proto_library(
     name = "configuration_py_pb2",
     deps = [":configuration_proto"],
-)
-
-cc_library(
-    name = "aggregation_protocol",
-    hdrs = ["aggregation_protocol.h"],
-    deps = [
-        ":aggregation_protocol_messages_cc_proto",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:cord",
-    ],
-)
-
-cc_library(
-    name = "resource_resolver",
-    hdrs = ["resource_resolver.h"],
-    deps = [
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:cord",
-    ],
 )
 
 cc_library(

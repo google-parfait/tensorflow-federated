@@ -20,31 +20,6 @@ package(
 )
 
 cc_library(
-    name = "tensorflow_testing",
-    srcs = ["tensorflow_testing.cc"],
-    hdrs = ["tensorflow_testing.h"],
-    deps = [
-        ":testing",
-        "//tensorflow_federated/cc/core/impl/aggregation/base",
-        "//tensorflow_federated/cc/core/impl/aggregation/core:tensor",
-        "//tensorflow_federated/cc/core/impl/aggregation/tensorflow:tf_checkpoint_reader",
-        "@com_google_absl//absl/container:btree",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/log:absl_log",
-        "@com_google_absl//absl/memory",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:cord",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_googletest//:gtest",
-        "@pypi//tensorflow:libtensorflow_cc",
-        "@pypi//tensorflow:libtensorflow_framework",
-        "@pypi//tensorflow:tf_header_lib",
-    ],
-)
-
-cc_library(
     name = "testing",
     srcs = ["testing.cc"],
     hdrs = ["testing.h"],
@@ -66,7 +41,6 @@ cc_library(
         "//tensorflow_federated/cc/core/impl/aggregation/core:tensor",
         "//tensorflow_federated/cc/core/impl/aggregation/protocol:checkpoint_builder",
         "//tensorflow_federated/cc/core/impl/aggregation/protocol:checkpoint_parser",
-        "//tensorflow_federated/cc/core/impl/aggregation/protocol:resource_resolver",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:cord",

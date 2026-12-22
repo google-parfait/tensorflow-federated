@@ -115,39 +115,3 @@ cc_test(
         "//tensorflow_federated/cc/testing:oss_test_main",
     ],
 )
-
-cc_library(
-    name = "clock",
-    srcs = ["clock.cc"],
-    hdrs = ["clock.h"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":base",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-    ],
-)
-
-cc_library(
-    name = "simulated_clock",
-    srcs = ["simulated_clock.cc"],
-    hdrs = ["simulated_clock.h"],
-    deps = [
-        ":clock",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-    ],
-)
-
-cc_test(
-    name = "simulated_clock_test",
-    srcs = ["simulated_clock_test.cc"],
-    deps = [
-        ":clock",
-        ":simulated_clock",
-        "//tensorflow_federated/cc/testing:oss_test_main",
-        "@com_google_absl//absl/time",
-    ],
-)
