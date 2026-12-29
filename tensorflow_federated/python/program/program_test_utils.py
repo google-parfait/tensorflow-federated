@@ -71,7 +71,7 @@ class TestMaterializableValueReference(
     if isinstance(self._type_signature, federated_language.SequenceType):
       return list(self._value) == list(other._value)  # pyrefly: ignore[bad-argument-type]
     else:
-      return self._value == other._value
+      return self._value == other._value  # pyrefly: ignore[bad-return]
 
 
 class TestSerializable(federated_language.Serializable):
